@@ -7,7 +7,8 @@
 --   Q^char^prof[^ts^1,4,7]             "please send char/prof" - or only the listed parts of version ts
 --   D^char^prof^ts^skill^max^i^n^ids   one chunk (i of n) of the recipe list
 --   L^char^prof1,prof2                 the full list of professions that char currently has
---   O^id^from^to^recipe^qty^status^by^updated^prof^note   a craft order (see Orders.lua)
+--   O^id^from^to^recipe^qty^status^by^updated^prof^note^placed^paid^price   a craft order (see Orders.lua)
+--   P, G, K, W, E, J                   profiles, shared stock, wishlist and events (see Guild.lua)
 --   A^char                             "please announce (V) everything you have for char" (sent when an L
 --                                      names a profession we have nothing for - the V was probably lost)
 --
@@ -20,7 +21,7 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local VERSION = "1.5.0"
+local VERSION = "1.7.0"
 ns.VERSION = VERSION
 
 local PREFIX = "SoggyAnvil2"
@@ -121,6 +122,7 @@ local function ItemLink(item)
     local ok, _, link = pcall(fn, item)
     if ok and type(link) == "string" and not IsSecret(link) and link:find("|H", 1, true) then return link end
 end
+ns.ItemLink = ItemLink
 
 -- Best link for a recipe: the item it makes, else the recipe spell, else its name.
 -- The item may not be loaded yet, so the answer comes through `done(link)` (at most ~1.5s later).
@@ -253,6 +255,8 @@ end
 local function CleanName(s)
     return (s:gsub("[,%^~|]", ""))
 end
+
+ns.EncodeToken, ns.DecodeToken = EncodeToken, DecodeToken
 
 local function TokenKey(t)
     return type(t) == "number" and ("#" .. t) or ("~" .. t)
@@ -550,6 +554,11 @@ local function AnnounceAll()
         local ok, err = pcall(ns.AnnounceOrders)
         if not ok then ns.Log("ERROR announcing orders: %s", tostring(err)) end
     end
+    -- profiles, stock, wishes and events (Guild.lua)
+    if ns.AnnounceGuild then
+        local ok, err = pcall(ns.AnnounceGuild)
+        if not ok then ns.Log("ERROR announcing guild data: %s", tostring(err)) end
+    end
     for char in pairs(DB.mine) do
         local c = DB.chars[char]
         if c and c.guild == ns.guild then
@@ -613,6 +622,33 @@ function ns.StoreMine(prof, skill, max, list, merge)
         Debounce("announce:" .. prof, 3, function() Announce(myKey, prof) end)
         RefreshUISoon()
     end
+end
+
+---------------------------------------------------------------------------
+-- Crafting cooldowns (transmutes, Mooncloth...): c.cds[token] = server time it's ready again, 0 = ready.
+-- The game only tells us about a cooldown while it runs, so a recipe is tracked from its first use on;
+-- these are tracked straight away.
+---------------------------------------------------------------------------
+local KNOWN_CDS = { [17187] = true, [18560] = true } -- Transmute: Arcanite, Mooncloth
+local cdsChanged = false
+
+local function NoteCooldown(tok, left)
+    left = (type(left) == "number" and not IsSecret(left)) and left or 0
+    if not tok or (left <= 0 and not KNOWN_CDS[tok] and not (DB.chars[myKey] and DB.chars[myKey].cds and DB.chars[myKey].cds[tok])) then return end
+    local c = ns.GetChar(myKey, true)
+    c.cds = c.cds or {}
+    local old = c.cds[tok]
+    local at = left > 0 and (GetServerTime() + floor(left)) or 0
+    if at == 0 and old and old <= GetServerTime() then return end -- was ready, still ready
+    if not old or math.abs(old - at) > 60 then
+        c.cds[tok] = at
+        cdsChanged = true
+    end
+end
+
+local function CooldownsScanned()
+    if cdsChanged and ns.ProfileChanged then ns.ProfileChanged() end
+    cdsChanged = false
 end
 
 ---------------------------------------------------------------------------
@@ -698,8 +734,15 @@ local function ScanRetail()
     local learned = {}
     for _, id in ipairs(ids) do
         local ok, r = pcall(T.GetRecipeInfo, id)
-        if ok and r and r.learned then learned[#learned + 1] = id end
+        if ok and r and r.learned then
+            learned[#learned + 1] = id
+            if T.GetRecipeCooldown then
+                local okc, left = pcall(T.GetRecipeCooldown, id)
+                if okc then NoteCooldown(id, left) end
+            end
+        end
     end
+    CooldownsScanned()
 
     local skill, max = info.skillLevel or 0, info.maxSkillLevel or 0
     local child = T.GetChildProfessionInfo and T.GetChildProfessionInfo()
@@ -742,9 +785,13 @@ local function ScanClassicTrade()
         if rname and rtype ~= "header" and rtype ~= "subheader" then
             local link = GetTradeSkillRecipeLink and GetTradeSkillRecipeLink(i)
             local tok = TokenFromLink(link, rname)
-            if tok then list[#list + 1] = tok end
+            if tok then
+                list[#list + 1] = tok
+                if GetTradeSkillCooldown then NoteCooldown(tok, GetTradeSkillCooldown(i)) end
+            end
         end
     end
+    CooldownsScanned()
     -- merge=true: search/"have materials" filters can hide recipes, so never drop known ones.
     ns.StoreMine(name, rank or 0, max or 0, list, true)
 end
@@ -1227,6 +1274,11 @@ function Startup()
     ns.RequestRoster()
     ns.Sync()
     nextBeat = GetTime() + HEARTBEAT_SECONDS + math.random() * 120
+    -- "welcome back": orders waiting, events coming up (once per login, after the first sync settles)
+    if not ns.reminded and ns.LoginReminder then
+        ns.reminded = true
+        C_Timer.After(20, function() pcall(ns.LoginReminder) end)
+    end
     -- If nobody answered (a lost message, or nobody else online yet), ask once more.
     C_Timer.After(45 + math.random() * 15, function()
         if #ns.ActivePeers() == 0 and IsInGuild() then
@@ -1406,11 +1458,25 @@ SlashCmdList.SOGGYANVIL = function(msg)
         ns.ShowUI(rest)
     elseif cmd == "orders" or cmd == "order" then
         if ns.ShowOrders then ns.ShowOrders() end
+    elseif cmd == "help" then
+        ns.ShowView("help")
+    elseif cmd == "need" or cmd == "request" then
+        ns.RequestMaterials(rest)
+    elseif cmd == "stock" then
+        ns.StockCommand(rest)
+    elseif cmd == "wish" or cmd == "wishlist" then
+        if rest == "" then ns.ShowView("wishes") else ns.AddWish(rest) end
+    elseif cmd == "event" or cmd == "events" then
+        if rest == "" then ns.ShowView("events") else ns.EventCommand(rest) end
     else
-        ns.Print("Commands:")
+        ns.Print("Commands (/anvil help shows them in the window, with how to use them):")
         ns.Print("  /anvil - open the window")
         ns.Print("  /anvil search <text> - open the window and search")
         ns.Print("  /anvil orders - craft orders (right-click a recipe to order it)")
+        ns.Print("  /anvil need 20 <item> - ask the guild for materials")
+        ns.Print("  /anvil stock on|off - share this character's bags and bank with the guild")
+        ns.Print("  /anvil wish <recipe> - ask for someone to learn a recipe (no text: show the wishlist)")
+        ns.Print("  /anvil event fri 20:00 Molten Core - post an event (no text: show events)")
         ns.Print("  /anvil sync - ask the guild for fresh data")
         ns.Print("  /anvil status - is syncing working, and who has the addon")
         ns.Print("  /anvil log [n] - show the last sync events")

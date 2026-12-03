@@ -5,6 +5,8 @@
 -- from the mailbox panel, which fills in the mail for them. Every change is a whole "O" message stamped with
 -- the time it was made: the newest one wins, so a lost or repeated message never breaks anything. Whoever
 -- placed or is crafting an order repeats it on every roll call / heartbeat until it's finished.
+-- A material request ("/anvil need") is the same kind of order with prof = "Materials" and the item ID as recipe:
+-- anyone may take it, and it skips the "crafted" step.
 local ADDON, ns = ...
 
 local OPEN, ACCEPTED, CRAFTED, SENT, DONE, CANCELLED = "open", "accepted", "crafted", "sent", "done", "cancelled"
@@ -32,15 +34,48 @@ local function Clean(s, max)
     return s
 end
 
+ns.CleanText = Clean
+
+-- "[Thorium Bar]" links become their plain name.
+local function StripLinks(s)
+    s = tostring(s or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    return (s:gsub("|H.-|h%[?(.-)%]?|h", "%1"))
+end
+ns.StripLinks = StripLinks
+
 local function Same(a, b)
     if not a or not b or a == "" or b == "" then return false end
     return a == b or ns.FullName(a) == ns.FullName(b)
 end
 ns.SameChar = Same
 
+-- Money: copper <-> "2g 50s". Typed amounts: "5" (gold), "5g", "2g50s", "75s".
+function ns.MoneyText(copper)
+    copper = math.floor(tonumber(copper) or 0)
+    local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+    local out = {}
+    if g > 0 then out[#out + 1] = g .. "g" end
+    if s > 0 then out[#out + 1] = s .. "s" end
+    if c > 0 or #out == 0 then out[#out + 1] = c .. "c" end
+    return table.concat(out, " ")
+end
+
+function ns.ParseMoney(s)
+    s = tostring(s or ""):lower():gsub("%s", "")
+    if s == "" then return 0 end
+    if s:match("^%d+%.?%d*$") then return math.floor(tonumber(s) * 10000 + 0.5) end
+    local g, sv, c = tonumber(s:match("(%d+)g")) or 0, tonumber(s:match("(%d+)s")) or 0, tonumber(s:match("(%d+)c")) or 0
+    return math.min(g * 10000 + sv * 100 + c, 99999999)
+end
+
 ---------------------------------------------------------------------------
 -- Names and recipes
 ---------------------------------------------------------------------------
+local MATS = "Materials" -- an order with this "profession" is a material request: recipe = the item
+ns.MATS = MATS
+local function IsMats(o) return o.prof == MATS end
+ns.IsMatsOrder = IsMats
+
 local function DisplayName(key)
     if not key or key == "" then return "anyone" end
     local full = ns.FullName(key) or key
@@ -48,11 +83,41 @@ local function DisplayName(key)
 end
 ns.OrderName = DisplayName
 
+local function ItemName(id)
+    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    local ok, name = pcall(fn or function() end, id)
+    if ok and type(name) == "string" then return name end
+    if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
+end
+ns.ItemName = ItemName
+
+function ns.ItemIcon(id)
+    local fn = (C_Item and C_Item.GetItemIconByID) or GetItemIcon
+    local ok, t = pcall(fn or function() end, id)
+    return ok and t or nil
+end
+
+-- How many of an item my character has (bags + bank).
+local function HaveCount(id)
+    if type(id) ~= "number" then return 0 end
+    local fn = (C_Item and C_Item.GetItemCount) or GetItemCount
+    local ok, n = pcall(fn or function() end, id, true)
+    return ok and type(n) == "number" and n or 0
+end
+ns.HaveCount = HaveCount
+
 function ns.OrderItemName(o)
     if type(o.recipe) == "number" then
+        if IsMats(o) then return ItemName(o.recipe) or ("Item #" .. o.recipe) end
         return ns.SpellName(o.recipe) or ("Recipe #" .. o.recipe)
     end
     return tostring(o.recipe)
+end
+
+function ns.OrderIcon(o)
+    if type(o.recipe) ~= "number" then return nil end
+    if IsMats(o) then return ns.ItemIcon(o.recipe) end
+    return ns.RecipeIcon(o.recipe)
 end
 
 -- Which of my characters can craft this recipe (nil if none).
@@ -75,13 +140,20 @@ local function MyCrafter(recipe, prof)
 end
 ns.MyCrafterFor = MyCrafter
 
+-- Can I take this order? Recipes: one of my characters knows it. Material requests: I have some.
+local function CanDo(o)
+    if IsMats(o) then return HaveCount(o.recipe) > 0 end
+    return MyCrafter(o.recipe, o.prof) ~= nil
+end
+
 ---------------------------------------------------------------------------
 -- Sending
 ---------------------------------------------------------------------------
 local function Encode(o)
     local recipe = type(o.recipe) == "number" and tostring(o.recipe) or ("~" .. Clean(o.recipe, 60))
-    return ("O^%s^%s^%s^%s^%d^%s^%s^%d^%s^%s^%d"):format(o.id, o.from, o.to or "", recipe, o.qty or 1,
-        o.status, o.by or "", o.updated or 0, Clean(o.prof, 30), Clean(o.note, NOTE_MAX), o.placed or o.updated or 0)
+    return ("O^%s^%s^%s^%s^%d^%s^%s^%d^%s^%s^%d^%d^%d"):format(o.id, o.from, o.to or "", recipe, o.qty or 1,
+        o.status, o.by or "", o.updated or 0, Clean(o.prof, 30), Clean(o.note, NOTE_MAX), o.placed or o.updated or 0,
+        o.paid and 1 or 0, o.price or 0)
 end
 
 local function Send(o)
@@ -116,7 +188,7 @@ end
 ---------------------------------------------------------------------------
 -- Placing and changing orders
 ---------------------------------------------------------------------------
-function ns.PlaceOrder(recipe, prof, qty, to, note)
+function ns.PlaceOrder(recipe, prof, qty, to, note, price)
     local me = Me()
     if not me or not IsInGuild() then ns.Print("You need to be in a guild to place orders."); return end
     if recipe == nil then return end
@@ -132,15 +204,37 @@ function ns.PlaceOrder(recipe, prof, qty, to, note)
     local o = {
         id = id, from = me, to = to or "", recipe = recipe, prof = Clean(prof, 30), qty = qty,
         status = OPEN, by = "", note = Clean(note, NOTE_MAX), placed = Now(),
+        price = math.max(0, math.min(99999999, math.floor(tonumber(price) or 0))),
     }
     Touch(o)
     Orders()[id] = o
     Send(o)
     ns.Log("Placed order %s: %s x%d for %s", id, ns.OrderItemName(o), qty, o.to ~= "" and o.to or "anyone")
-    local who = o.to ~= "" and DisplayName(o.to) or "anyone who can craft it"
-    ns.Print(("Order placed: %dx %s - %s will see it."):format(qty, ns.OrderItemName(o), who))
+    local who = o.to ~= "" and DisplayName(o.to) or (IsMats(o) and "the whole guild" or "anyone who can craft it")
+    ns.Print(("%s: %dx %s%s - %s will see it."):format(IsMats(o) and "Request placed" or "Order placed", qty,
+        ns.OrderItemName(o), o.price > 0 and (" for " .. ns.MoneyText(o.price)) or "", who))
     ns.RefreshUISoon()
     return o
+end
+
+-- "/anvil need 20 [Thorium Bar]", "/anvil need 20 Thorium Bar", "/anvil need Thorium Bar"
+function ns.RequestMaterials(text)
+    text = tostring(text or "")
+    local qty, rest = text:match("^(%d+)%s*[xX]?%s+(.+)$")
+    rest = rest or text
+    local id = tonumber(rest:match("item:(%d+)"))
+    local name = Clean(StripLinks(rest), 60)
+    if not id and name ~= "" then
+        -- the game knows the item if you've seen it this session
+        local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+        local ok, _, link = pcall(fn or function() end, name)
+        id = ok and type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+    end
+    if not id and name == "" then
+        ns.Print("Usage: /anvil need <how many> <item name or shift-click the item>")
+        return
+    end
+    return ns.PlaceOrder(id or name, MATS, tonumber(qty) or 1, "", "")
 end
 
 -- What I may do with an order right now: a list of { label, status } (status = what it becomes).
@@ -155,17 +249,34 @@ function ns.OrderActions(o)
     end
     if crafting then
         if o.status == ACCEPTED then
-            acts[#acts + 1] = { "Crafted", CRAFTED }
+            -- materials need no crafting: straight to the mailbox
+            acts[#acts + 1] = IsMats(o) and { "Mailed", SENT } or { "Crafted", CRAFTED }
             acts[#acts + 1] = { "Drop", OPEN }
         elseif o.status == CRAFTED then
             acts[#acts + 1] = { "Mailed", SENT }
         end
     end
-    if not mine and o.status == OPEN and (o.to == "" or Same(o.to, me)) and MyCrafter(o.recipe, o.prof) then
+    -- anyone may answer a material request (they may go and get it); recipes need someone who knows them
+    if not mine and o.status == OPEN and (o.to == "" or Same(o.to, me)) and (IsMats(o) or MyCrafter(o.recipe, o.prof)) then
         acts[#acts + 1] = { "Accept", ACCEPTED }
         if Same(o.to, me) then acts[#acts + 1] = { "Decline", OPEN } end
     end
+    -- payment: once someone took the order, buyer or crafter can mark it paid; only the crafter can take that back
+    if o.by ~= "" and o.status ~= CANCELLED then
+        if not o.paid and (mine or crafting) then acts[#acts + 1] = { "Paid", "paid" }
+        elseif o.paid and crafting then acts[#acts + 1] = { "Unpaid", "unpaid" } end
+    end
     return acts
+end
+
+function ns.SetOrderPaid(id, paid)
+    local o = Orders()[id]
+    if not o or not Me() then return end
+    o.paid = paid and true or nil
+    Touch(o)
+    Send(o)
+    ns.Log("Order %s: paid = %s", id, tostring(paid))
+    ns.RefreshUISoon()
 end
 
 function ns.SetOrderStatus(id, status, quiet)
@@ -176,7 +287,7 @@ function ns.SetOrderStatus(id, status, quiet)
     if status == ACCEPTED then
         o.by = me
     elseif status == OPEN then
-        if Same(o.by, me) then o.by = "" end           -- dropped: anyone can take it again
+        if Same(o.by, me) then o.by = ""; o.paid = nil end -- dropped: anyone can take it again
         if Same(o.to, me) then o.to = "" end           -- declined: open to the whole guild
     end
     o.status = status
@@ -185,7 +296,9 @@ function ns.SetOrderStatus(id, status, quiet)
     ns.Log("Order %s: %s -> %s", id, tostring(was), status)
     if not quiet then
         local item = ns.OrderItemName(o)
-        if status == ACCEPTED then
+        if status == ACCEPTED and IsMats(o) then
+            ns.Print(("You'll send %s %dx %s. The mailbox panel fills in the mail for you."):format(DisplayName(o.from), o.qty, item))
+        elseif status == ACCEPTED then
             ns.Print(("You accepted %s's order: %dx %s. Mark it Crafted when it's done."):format(DisplayName(o.from), o.qty, item))
         elseif status == CRAFTED then
             ns.Print(("Crafted! Mail it to %s from the mailbox - The Soggy Anvil fills in the mail for you."):format(DisplayName(o.from)))
@@ -215,7 +328,7 @@ local function Notify(o, was)
             local pos = ns.QueuePosition(o)
             ns.Print(("%s accepted your order: %dx %s%s."):format(DisplayName(o.by), qty, item,
                 pos and pos > 1 and (" - you're #%d in their queue"):format(pos) or "")); Ping()
-            Toast("Order accepted", ("%s will craft your %dx %s"):format(DisplayName(o.by), qty, item), o)
+            Toast("Order accepted", ("%s will %s your %dx %s"):format(DisplayName(o.by), IsMats(o) and "send" or "craft", qty, item), o)
         elseif o.status == CRAFTED and was ~= CRAFTED then
             ns.Print(("%s crafted your %dx %s - it's on its way by mail."):format(DisplayName(o.by), qty, item)); Ping()
         elseif o.status == SENT and was ~= SENT then
@@ -230,7 +343,10 @@ local function Notify(o, was)
         if Same(o.to, me) then
             ns.Print(("New craft order for you: %s wants %dx %s. Type /anvil orders"):format(DisplayName(o.from), qty, item)); Ping()
             Toast("New craft order for you", ("%s wants %dx %s"):format(DisplayName(o.from), qty, item), o)
-        elseif o.to == "" and MyCrafter(o.recipe, o.prof) then
+        elseif o.to == "" and IsMats(o) and CanDo(o) then
+            ns.Print(("%s needs %dx %s - you have %d. Type /anvil orders"):format(DisplayName(o.from), qty, item, HaveCount(o.recipe))); Ping()
+            Toast("Material request", ("%s needs %dx %s - you have some"):format(DisplayName(o.from), qty, item), o)
+        elseif o.to == "" and not IsMats(o) and CanDo(o) then
             ns.Print(("New guild order you can craft: %s wants %dx %s. Type /anvil orders"):format(DisplayName(o.from), qty, item)); Ping()
             Toast("New guild order", ("%s wants %dx %s - you can craft it"):format(DisplayName(o.from), qty, item), o)
         end
@@ -239,7 +355,7 @@ local function Notify(o, was)
     end
 end
 
-ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated, prof, note, placed)
+ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated, prof, note, placed, paid, price)
     updated, qty, placed = tonumber(updated), tonumber(qty), tonumber(placed)
     if not id or id == "" or #id > 16 or not from or from == "" or not recipe or recipe == "" then return end
     if not updated or not qty or not KNOWN[status] then return end
@@ -266,8 +382,16 @@ ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated,
     o.qty = math.max(1, math.min(MAX_QTY, math.floor(qty)))
     o.recipe = recipe:sub(1, 1) == "~" and recipe:sub(2) or (tonumber(recipe) or recipe)
     o.prof, o.note = prof or "", note or ""
+    -- versions before 1.6 don't send "paid": keep what we know instead of clearing it
+    local wasPaid = o.paid
+    if paid == "1" then o.paid = true elseif paid == "0" then o.paid = nil end
+    price = tonumber(price)
+    if price then o.price = math.max(0, math.min(99999999, math.floor(price))) end
     ns.Log("<- order %s %s (%s x%d) from %s", id, status, tostring(o.recipe), o.qty, sender)
     if status ~= was then Notify(o, was) end
+    if o.paid and not wasPaid and was and Same(o.by, Me()) then
+        ns.Print(("%s marked the order for %s as paid."):format(DisplayName(sender), ns.OrderItemName(o)))
+    end
     ns.RefreshUISoon()
 end
 
@@ -336,7 +460,7 @@ function ns.OrderSections()
     end
     -- open guild orders you can craft come first
     local canDo = {}
-    for _, o in ipairs(by.guild) do canDo[o] = MyCrafter(o.recipe, o.prof) and 1 or 0 end
+    for _, o in ipairs(by.guild) do canDo[o] = CanDo(o) and 1 or 0 end
     table.sort(by.action, ByPlaced)
     table.sort(by.queue, function(a, b)
         -- crafted ones (ready to mail) first, then the queue in order
@@ -375,12 +499,13 @@ function ns.OrdersWaiting()
     return n
 end
 
-function ns.CanCraftOrder(o) return MyCrafter(o.recipe, o.prof) ~= nil end
+function ns.CanCraftOrder(o) return CanDo(o) end
 
 function ns.OrderStatusText(o)
     local by = DisplayName(o.by)
     if o.status == OPEN then
-        return o.to ~= "" and ("Waiting for " .. DisplayName(o.to)) or "Waiting for a crafter"
+        if o.to ~= "" then return "Waiting for " .. DisplayName(o.to) end
+        return IsMats(o) and "Waiting for someone who has it" or "Waiting for a crafter"
     elseif o.status == ACCEPTED then
         local pos, len = ns.QueuePosition(o)
         if pos then return ("#%d of %d in %s's queue"):format(pos, len, by) end
@@ -402,7 +527,7 @@ local UseItem = (CC and CC.UseContainerItem) or UseContainerItem
 local function SlotItem(bag, slot)
     if CC and CC.GetContainerItemInfo then
         local ok, info = pcall(CC.GetContainerItemInfo, bag, slot)
-        if ok and type(info) == "table" then return info.itemID, info.stackCount or 1, info.isLocked end
+        if ok and type(info) == "table" then return info.itemID, info.stackCount or 1, info.isLocked, info.isBound end
         return nil
     end
     if GetContainerItemInfo then
@@ -411,8 +536,10 @@ local function SlotItem(bag, slot)
         return id, count or 1, locked
     end
 end
+ns.SlotItem, ns.NumSlots = SlotItem, NumSlots
 
 local function LastBag() return NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4 end
+ns.LastBag = LastBag
 
 -- { [itemID] = count in my bags }
 local function BagCounts(ids)
@@ -449,15 +576,9 @@ local function PickStacks(want)
     return out
 end
 
-local function ItemName(id)
-    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-    local ok, name = pcall(fn or function() end, id)
-    return ok and type(name) == "string" and name or nil
-end
-
 -- What a recipe needs, times how many: { [itemID] = count }, or nil if the game can't tell.
 local function Materials(o)
-    if type(o.recipe) ~= "number" or not (C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic) then return nil end
+    if IsMats(o) or type(o.recipe) ~= "number" or not (C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic) then return nil end
     local ok, s = pcall(C_TradeSkillUI.GetRecipeSchematic, o.recipe, false)
     if not ok or type(s) ~= "table" then return nil end
     local want, any = {}, false
@@ -507,7 +628,20 @@ local function AttachedState()
     return used
 end
 
-local function FillMail(name, subject, want, kind, id, label)
+-- Put money in the mail the way the Send Mail tab's own money boxes do, so Send picks it up.
+local function SetMailMoney(copper)
+    if SendMailMoney and MoneyInputFrame_SetCopper then
+        pcall(MoneyInputFrame_SetCopper, SendMailMoney, copper)
+    elseif SetSendMailMoney then
+        pcall(SetSendMailMoney, copper)
+    end
+    if SendMailSendMoneyButton and SendMailSendMoneyButton.SetChecked then
+        SendMailSendMoneyButton:SetChecked(true)
+        if SendMailCODButton then SendMailCODButton:SetChecked(false) end
+    end
+end
+
+local function FillMail(name, subject, want, kind, id, label, money)
     -- The Send Mail tab is opened by the player: clicking it from addon code can break the mailbox.
     if not SendTabOpen() then
         ns.Print("Open the Send Mail tab first, then click again.")
@@ -522,6 +656,16 @@ local function FillMail(name, subject, want, kind, id, label)
     if SendMailNameEditBox then SendMailNameEditBox:SetText(name) end
     if SendMailSubjectEditBox then SendMailSubjectEditBox:SetText(subject) end
     pending = { id = id, kind = kind, name = name, at = GetTime() }
+    if money then
+        if GetMoney and GetMoney() < money then
+            ns.Print(("You don't have %s on you."):format(ns.MoneyText(money)))
+            pending = nil
+            return
+        end
+        SetMailMoney(money)
+        ns.Print(("Mail to %s with %s is filled in - check it, then press Send."):format(name, ns.MoneyText(money)))
+        return
+    end
     local stacks = want and PickStacks(want) or {}
     if #stacks == 0 then
         ns.Print(("Mail to %s is filled in. Nothing for it in your bags - %s"):format(name, label))
@@ -567,7 +711,9 @@ local function MailRows()
     for _, o in ipairs(ns.OrderList()) do
         local item = ns.OrderItemName(o)
         if Same(o.by, me) and (o.status == ACCEPTED or o.status == CRAFTED) then
-            local product = ns.RecipeProduct(o.recipe)
+            local product
+            if IsMats(o) then product = type(o.recipe) == "number" and o.recipe or nil
+            else product = ns.RecipeProduct(o.recipe) end
             if product then
                 local have = BagCounts({ [product] = true })[product] or 0
                 local text
@@ -576,7 +722,7 @@ local function MailRows()
                 elseif have > 0 then
                     text = ("send %d of %d %s"):format(have, o.qty, ItemName(product) or item)
                 else
-                    text = ("craft %dx %s first"):format(o.qty, item)
+                    text = ("%s %dx %s first"):format(IsMats(o) and "get" or "craft", o.qty, item)
                 end
                 rows[#rows + 1] = {
                     who = o.from, text = text, ready = have > 0,
@@ -605,6 +751,16 @@ local function MailRows()
                     end,
                 }
             end
+        end
+        -- the agreed price, once someone took my order
+        if Same(o.from, me) and o.by ~= "" and not o.paid and (o.price or 0) > 0 and ACTIVE[o.status] then
+            rows[#rows + 1] = {
+                who = o.by, text = ("pay %s for %s"):format(ns.MoneyText(o.price), item), ready = true,
+                click = function()
+                    FillMail(ns.FullName(o.by), ("%s payment for %dx %s"):format(MAIL_TAG, o.qty, item),
+                        nil, "pay", o.id, "", o.price)
+                end,
+            }
         end
     end
     return rows
@@ -756,6 +912,9 @@ ev:SetScript("OnEvent", function(_, event)
         elseif p.kind == "mats" then
             o.matsSent = true
             ns.Print("Materials mailed.")
+        elseif p.kind == "pay" and not o.paid then
+            ns.SetOrderPaid(p.id, true)
+            ns.Print(("Payment sent - the order is marked as paid and %s will see it."):format(DisplayName(o.by)))
         end
         ns.Debounce("mailpanel", 0.5, ns.RefreshMailPanel)
     elseif event == "BAG_UPDATE_DELAYED" then
