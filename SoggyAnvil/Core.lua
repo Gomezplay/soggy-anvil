@@ -21,7 +21,7 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local VERSION = "1.7.0"
+local VERSION = "1.7.1"
 ns.VERSION = VERSION
 
 local PREFIX = "SoggyAnvil2"
@@ -116,10 +116,11 @@ function ns.RecipeProduct(id)
     return out
 end
 
+-- GetItemInfo on any client (does nothing where there is none); call it through pcall.
+ns.GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo or function() end
+
 local function ItemLink(item)
-    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-    if not fn then return nil end
-    local ok, _, link = pcall(fn, item)
+    local ok, _, link = pcall(ns.GetItemInfo, item)
     if ok and type(link) == "string" and not IsSecret(link) and link:find("|H", 1, true) then return link end
 end
 ns.ItemLink = ItemLink
@@ -371,7 +372,13 @@ local function Debounce(key, delay, fn)
     end)
 end
 ns.Debounce = Debounce
-ns.GetServerTime = GetServerTime
+
+-- A new id for orders, wishes and events: the time plus a random part, unique in `tbl`.
+function ns.NewId(tbl)
+    local id
+    repeat id = ("%x%04x"):format(GetServerTime(), math.random(0, 65535)) until not tbl[id]
+    return id
+end
 
 local function RefreshUISoon()
     Debounce("ui", 0.3, function() if ns.RefreshUI then ns.RefreshUI() end end)
@@ -434,6 +441,12 @@ end
 
 function ns.QueueLength() return #ctrlQ + #dataQ end
 ns.QueueCtrl = QueueCtrl
+
+-- Bulk data (shared stock) waits behind control messages, like recipe lists do.
+function ns.QueueData(msg)
+    for _, item in ipairs(dataQ) do if item.msg == msg then return end end
+    dataQ[#dataQ + 1] = { msg = msg }
+end
 
 local function ProcessQueue()
     if not IsInGuild() then

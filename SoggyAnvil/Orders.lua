@@ -17,8 +17,7 @@ local KEEP_ACTIVE = 21 * 86400  -- an order nobody touched for this long is drop
 local MAX_QTY, NOTE_MAX = 200, 60
 local MAX_ACTIVE = 25 -- open orders one person may have at a time
 
-local function Now() return (ns.GetServerTime and ns.GetServerTime()) or time() end
-local function Me() return ns.MyKey and ns.MyKey() end
+local Now, Me = GetServerTime, ns.MyKey
 
 local function Orders()
     local DB = ns.DB and ns.DB()
@@ -84,8 +83,7 @@ end
 ns.OrderName = DisplayName
 
 local function ItemName(id)
-    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-    local ok, name = pcall(fn or function() end, id)
+    local ok, name = pcall(ns.GetItemInfo, id)
     if ok and type(name) == "string" then return name end
     if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
 end
@@ -149,21 +147,19 @@ end
 ---------------------------------------------------------------------------
 -- Sending
 ---------------------------------------------------------------------------
-local function Encode(o)
-    local recipe = type(o.recipe) == "number" and tostring(o.recipe) or ("~" .. Clean(o.recipe, 60))
+local function Encode(o, noteMax, recipeMax)
+    local recipe = type(o.recipe) == "number" and tostring(o.recipe) or ("~" .. Clean(o.recipe, recipeMax or 60))
     return ("O^%s^%s^%s^%s^%d^%s^%s^%d^%s^%s^%d^%d^%d"):format(o.id, o.from, o.to or "", recipe, o.qty or 1,
-        o.status, o.by or "", o.updated or 0, Clean(o.prof, 30), Clean(o.note, NOTE_MAX), o.placed or o.updated or 0,
-        o.paid and 1 or 0, o.price or 0)
+        o.status, o.by or "", o.updated or 0, Clean(o.prof, 30), Clean(o.note, noteMax or NOTE_MAX),
+        o.placed or o.updated or 0, o.paid and 1 or 0, o.price or 0)
 end
 
 local function Send(o)
     if not IsInGuild() then return end
+    -- long names: shorten the note, then (for recipes sent by name) the name, until it fits
     local msg = Encode(o)
-    if #msg > 250 then -- long names + note: shorten the note until it fits
-        local over = #msg - 250
-        o = setmetatable({ note = Clean(o.note, math.max(0, #Clean(o.note, NOTE_MAX) - over)) }, { __index = o })
-        msg = Encode(o)
-    end
+    if #msg > 250 then msg = Encode(o, math.max(0, #Clean(o.note, NOTE_MAX) - (#msg - 250))) end
+    if #msg > 250 then msg = Encode(o, 0, math.max(1, #Clean(o.recipe, 60) - (#msg - 250))) end
     ns.QueueCtrl(msg)
 end
 
@@ -199,8 +195,7 @@ function ns.PlaceOrder(recipe, prof, qty, to, note, price)
         ns.Print(("You already have %d open orders - wait for some to finish first."):format(active))
         return
     end
-    local id
-    repeat id = ("%x%04x"):format(Now(), math.random(0, 65535)) until not Orders()[id]
+    local id = ns.NewId(Orders())
     local o = {
         id = id, from = me, to = to or "", recipe = recipe, prof = Clean(prof, 30), qty = qty,
         status = OPEN, by = "", note = Clean(note, NOTE_MAX), placed = Now(),
@@ -226,8 +221,7 @@ function ns.RequestMaterials(text)
     local name = Clean(StripLinks(rest), 60)
     if not id and name ~= "" then
         -- the game knows the item if you've seen it this session
-        local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-        local ok, _, link = pcall(fn or function() end, name)
+        local ok, _, link = pcall(ns.GetItemInfo, name)
         id = ok and type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
     end
     if not id and name == "" then
@@ -361,10 +355,13 @@ ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated,
     if not updated or not qty or not KNOWN[status] then return end
     to, by = to or "", by or ""
     local o = Orders()[id]
+    local fromBuyer = Same(sender, from)
     -- Only people involved may speak for an order: who placed it, who takes it, who crafted / was asked.
-    local ok = Same(sender, from) or (by ~= "" and Same(sender, by))
+    local ok = fromBuyer or (by ~= "" and Same(sender, by))
         or (o and ((o.by ~= "" and Same(sender, o.by)) or (o.to ~= "" and Same(sender, o.to))))
     if not ok then return end
+    -- An order "from me" that I don't have was never placed by me: someone made it up.
+    if not o and not fromBuyer and Same(from, Me()) then return end
     if o then
         if o.from ~= from and not Same(o.from, from) then return end -- same id, different person: not this order
         if (o.updated or 0) >= updated then return end             -- we already know something newer
@@ -372,21 +369,26 @@ ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated,
         if status == ACCEPTED and o.status ~= OPEN and o.by ~= "" and not Same(by, o.by) and not Same(sender, from) then return end
     end
     local was = o and o.status
-    if not o then
+    local fresh = not o
+    if fresh then
         o = { id = id, placed = updated }
         Orders()[id] = o
     end
-    -- when it was really placed (decides the place in the crafter's queue); never in the future
-    if placed and placed > 0 and placed <= updated then o.placed = placed end
     o.from, o.to, o.by, o.status, o.updated = from, to, by, status, updated
-    o.qty = math.max(1, math.min(MAX_QTY, math.floor(qty)))
-    o.recipe = recipe:sub(1, 1) == "~" and recipe:sub(2) or (tonumber(recipe) or recipe)
-    o.prof, o.note = prof or "", note or ""
+    -- What is ordered and for how much is the buyer's to say. Others only pass it on to someone who
+    -- hasn't seen the order yet, never change it.
+    if fresh or fromBuyer then
+        -- when it was really placed (decides the place in the crafter's queue); never in the future
+        if placed and placed > 0 and placed <= updated then o.placed = placed end
+        o.qty = math.max(1, math.min(MAX_QTY, math.floor(qty)))
+        o.recipe = recipe:sub(1, 1) == "~" and recipe:sub(2) or (tonumber(recipe) or recipe)
+        o.prof, o.note = prof or "", note or ""
+        price = tonumber(price)
+        if price then o.price = math.max(0, math.min(99999999, math.floor(price))) end
+    end
     -- versions before 1.6 don't send "paid": keep what we know instead of clearing it
     local wasPaid = o.paid
     if paid == "1" then o.paid = true elseif paid == "0" then o.paid = nil end
-    price = tonumber(price)
-    if price then o.price = math.max(0, math.min(99999999, math.floor(price))) end
     ns.Log("<- order %s %s (%s x%d) from %s", id, status, tostring(o.recipe), o.qty, sender)
     if status ~= was then Notify(o, was) end
     if o.paid and not wasPaid and was and Same(o.by, Me()) then
@@ -398,6 +400,12 @@ end
 ---------------------------------------------------------------------------
 -- The list for the window
 ---------------------------------------------------------------------------
+local function ByPlaced(a, b)
+    if (a.placed or 0) ~= (b.placed or 0) then return (a.placed or 0) < (b.placed or 0) end
+    return a.id < b.id
+end
+local function NewestFirst(a, b) return (a.updated or 0) > (b.updated or 0) end
+
 -- A crafter's queue: the orders they accepted and haven't crafted yet, first ordered = first served.
 local function QueueOf(crafter)
     local q = {}
@@ -405,10 +413,7 @@ local function QueueOf(crafter)
     for _, o in pairs(Orders()) do
         if o.status == ACCEPTED and Same(o.by, crafter) then q[#q + 1] = o end
     end
-    table.sort(q, function(a, b)
-        if (a.placed or 0) ~= (b.placed or 0) then return (a.placed or 0) < (b.placed or 0) end
-        return a.id < b.id
-    end)
+    table.sort(q, ByPlaced)
     return q
 end
 
@@ -418,12 +423,6 @@ function ns.QueuePosition(o)
     local q = QueueOf(o.by)
     for i, x in ipairs(q) do if x == o then return i, #q end end
 end
-
-local function ByPlaced(a, b)
-    if (a.placed or 0) ~= (b.placed or 0) then return (a.placed or 0) < (b.placed or 0) end
-    return a.id < b.id
-end
-local function NewestFirst(a, b) return (a.updated or 0) > (b.updated or 0) end
 
 -- The Orders tab, in sections. filter: nil (everything) or one section's key.
 local SECTIONS = {
@@ -536,23 +535,29 @@ local function SlotItem(bag, slot)
         return id, count or 1, locked
     end
 end
-ns.SlotItem, ns.NumSlots = SlotItem, NumSlots
-
 local function LastBag() return NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4 end
 ns.LastBag = LastBag
 
--- { [itemID] = count in my bags }
-local function BagCounts(ids)
+-- { [itemID] = count } in `bags` (default: the bags I carry). Only the items in `ids` if given;
+-- soulbound items left out if `unbound`.
+local function CountItems(bags, ids, unbound)
     local have = {}
     if not NumSlots then return have end
-    for bag = 0, LastBag() do
+    if not bags then
+        bags = {}
+        for b = 0, LastBag() do bags[#bags + 1] = b end
+    end
+    for _, bag in ipairs(bags) do
         for slot = 1, (NumSlots(bag) or 0) do
-            local id, count = SlotItem(bag, slot)
-            if id and ids[id] then have[id] = (have[id] or 0) + count end
+            local id, count, _, bound = SlotItem(bag, slot)
+            if id and (not ids or ids[id]) and not (unbound and bound) then have[id] = (have[id] or 0) + count end
         end
     end
     return have
 end
+ns.CountItems = CountItems
+
+local function BagCounts(ids) return CountItems(nil, ids) end
 
 -- Stacks to attach so that each item reaches its wanted count (biggest stacks first: fewest attachments).
 local function PickStacks(want)
@@ -614,7 +619,7 @@ end
 local MAIL_TAG = "[Soggy Anvil]"
 local panel, mcPanel
 local pending -- the mail we filled: { id, kind = "item"/"mats", name, at }
-local lastSendTo
+local lastSendTo, lastSendSubject
 
 local function MailOpen() return MailFrame and MailFrame:IsShown() end
 local function SendTabOpen() return SendMailFrame and SendMailFrame:IsShown() end
@@ -655,7 +660,7 @@ local function FillMail(name, subject, want, kind, id, label, money)
     end
     if SendMailNameEditBox then SendMailNameEditBox:SetText(name) end
     if SendMailSubjectEditBox then SendMailSubjectEditBox:SetText(subject) end
-    pending = { id = id, kind = kind, name = name, at = GetTime() }
+    pending = { id = id, kind = kind, name = name, subject = subject, at = GetTime() }
     if money then
         if GetMoney and GetMoney() < money then
             ns.Print(("You don't have %s on you."):format(ns.MoneyText(money)))
@@ -903,7 +908,9 @@ ev:SetScript("OnEvent", function(_, event)
         local p = pending
         pending = nil
         if not p or GetTime() - p.at > 600 then return end
-        if lastSendTo and lastSendTo:lower() ~= p.name:lower() then return end -- that mail went to someone else
+        -- only the mail we filled: same person and our subject (not another mail to them sent meanwhile)
+        if lastSendTo and lastSendTo:lower() ~= p.name:lower() then return end
+        if lastSendSubject and lastSendSubject ~= p.subject then return end
         local o = Orders()[p.id]
         if not o then return end
         if p.kind == "item" and ACTIVE[o.status] and o.status ~= SENT then
@@ -922,7 +929,10 @@ ev:SetScript("OnEvent", function(_, event)
     end
 end)
 
--- Remember who the last mail was sent to, so only the mail we filled marks an order as mailed.
+-- Remember who the last mail was sent to (and its subject), so only the mail we filled marks an order as mailed.
 if type(SendMail) == "function" and hooksecurefunc then
-    hooksecurefunc("SendMail", function(to) if type(to) == "string" then lastSendTo = to end end)
+    hooksecurefunc("SendMail", function(to, subject)
+        if type(to) == "string" then lastSendTo = to end
+        lastSendSubject = type(subject) == "string" and subject or nil
+    end)
 end

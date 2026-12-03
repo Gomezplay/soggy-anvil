@@ -150,7 +150,7 @@ local STEPS = { open = 1, accepted = 2, crafted = 3, sent = 4, done = 4 }
 -- "just now", "5m ago", "3h ago", "2d ago"
 local function Ago(t)
     if not t or t == 0 then return "" end
-    local d = math.max(0, ((ns.GetServerTime and ns.GetServerTime()) or time()) - t)
+    local d = math.max(0, GetServerTime() - t)
     if d < 60 then return "just now" end
     if d < 3600 then return math.floor(d / 60) .. "m ago" end
     if d < 86400 then return math.floor(d / 3600) .. "h ago" end
@@ -330,6 +330,11 @@ local function BuildOrderEntries(q)
     end
 end
 
+local function AnyOnline(holders)
+    for _, h in ipairs(holders) do if ns.IsOnline(h.key) then return true end end
+    return false
+end
+
 local function BuildStockEntries(q)
     for _, e in ipairs(ns.StockList and ns.StockList() or {}) do
         local ok = Matches(q, e.name)
@@ -338,9 +343,7 @@ local function BuildStockEntries(q)
                 if ShortName(h.key):lower():find(q, 1, true) then ok = true; break end
             end
         end
-        if ok and (not onlineOnly or (function()
-            for _, h in ipairs(e.holders) do if ns.IsOnline(h.key) then return true end end
-        end)()) then
+        if ok and (not onlineOnly or AnyOnline(e.holders)) then
             entries[#entries + 1] = { stock = e }
         end
     end
@@ -443,7 +446,7 @@ local function EntryId(e)
     if e.event then return "e:" .. e.event.id end
     if e.wish then return "w:" .. e.wish.id end
     if e.help then return "?:" .. e.help[1] end
-    if e.crafters then return "r:" .. e.prof .. "" .. tostring(e.name) end
+    if e.crafters then return "r:" .. e.prof .. "\1" .. tostring(e.name) end
     return "m:" .. tostring(e.key)
 end
 
@@ -510,8 +513,7 @@ local function Muted(s) return "|c" .. MUTED_HEX .. s .. "|r" end
 -- The game's rarity color for an item ("|cff1eff00" for green...), or nil if it isn't known (yet).
 local function QualityHex(item)
     if not item then return nil end
-    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-    local ok, _, _, q = pcall(fn or function() end, item)
+    local ok, _, _, q = pcall(ns.GetItemInfo, item)
     if not ok or type(q) ~= "number" then
         -- not loaded yet: ask the server; GET_ITEM_INFO_RECEIVED redraws the list
         if type(item) == "number" and C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, item) end
@@ -641,7 +643,7 @@ local function UpdateRows()
                 row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 local cancelled = ev.state == "cancelled"
                 row.name:SetText(cancelled and Muted(ev.title .. "  (cancelled)") or ev.title)
-                local started = ev.when <= ((ns.GetServerTime and ns.GetServerTime()) or time())
+                local started = ev.when <= GetServerTime()
                 row.sub:SetText(started and Muted("started " .. date("%H:%M", ev.when)) or ("|cffffc75c" .. date("%a %d %b %H:%M", ev.when) .. "|r"))
                 local roster = ns.EventRoster(ev)
                 local mine = ev.signups[me]
