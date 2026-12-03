@@ -19,7 +19,7 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local VERSION = "1.2.0"
+local VERSION = "1.3.0"
 ns.VERSION = VERSION
 
 local PREFIX = "SoggyAnvil2"
@@ -39,7 +39,7 @@ ns.guild = nil
 ns.peers = {}   -- [name] = { seen = GetTime(), version = "1.2.0" or "1.1" }
 ns.stats = { sent = 0, failed = 0, received = 0, echo = 0, secret = 0 }
 
-local DB, myKey
+local DB, myKey, myFirst
 
 ---------------------------------------------------------------------------
 -- Client compatibility helpers
@@ -153,6 +153,30 @@ local function NormalizeName(name)
 end
 ns.NormalizeName = NormalizeName
 
+-- WoW Forever characters have a surname: the guild list and addon messages say "Yasuo Hasakey",
+-- while UnitName("player") returns "Yasuo", "Hasakey". The full name is the unique one, so that's the key.
+local SURNAME_SEP = " "
+if type(Constants) == "table" and type(Constants.CharacterNameSeparatorConsts) == "table"
+    and type(Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR) == "string" then
+    SURNAME_SEP = Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR
+end
+
+local function ReadMyName()
+    local first, second = (UnitNameUnmodified or UnitName)("player")
+    if IsSecret(first) or type(first) ~= "string" or first == "" then return nil end
+    first = NormalizeName(first)
+    if not IsSecret(second) and type(second) == "string" and second ~= "" then
+        -- elsewhere the second value is a realm name: never treat that as a surname
+        local realm = GetRealmName and GetRealmName() or ""
+        local norm = GetNormalizedRealmName and GetNormalizedRealmName()
+        if IsSecret(realm) or type(realm) ~= "string" then realm = "" end
+        if second ~= realm and second ~= norm and second ~= realm:gsub("[%s%-]", "") then
+            return first .. SURNAME_SEP .. second, first
+        end
+    end
+    return first, first
+end
+
 ---------------------------------------------------------------------------
 -- Encoding
 ---------------------------------------------------------------------------
@@ -214,6 +238,27 @@ function ns.GetChar(key, create)
 end
 
 function ns.IsMine(key) return DB.mine[key] == true end
+
+-- The name the game uses for a saved character: its full "Name Surname" when we know it.
+function ns.FullName(key)
+    if type(key) ~= "string" then return key end
+    local c = DB and DB.chars[key]
+    local owner = c and c.owner
+    if type(owner) == "string" and owner ~= key and owner:sub(1, #key + #SURNAME_SEP) == key .. SURNAME_SEP then
+        return owner
+    end
+    return key
+end
+
+-- The roster entry for a saved character (by its key, or its full name).
+function ns.RosterOf(key)
+    return ns.roster[key] or ns.roster[ns.FullName(key)]
+end
+
+-- What we heard from a saved character's player (by its key, or its full name).
+function ns.PeerOf(key)
+    return ns.peers[key] or ns.peers[ns.FullName(key)]
+end
 function ns.MyKey() return myKey end
 function ns.DB() return DB end
 
@@ -226,7 +271,7 @@ function ns.VisibleChars()
     local me = DB.chars[myKey]
     if me then me.guild = ns.guild end
     for key, c in pairs(DB.chars) do
-        if c.guild == ns.guild and next(c.profs) and (not useRoster or ns.roster[key] or DB.mine[key]) then
+        if c.guild == ns.guild and next(c.profs) and (not useRoster or ns.RosterOf(key) or DB.mine[key]) then
             out[#out + 1] = { key = key, c = c }
         end
     end
@@ -236,9 +281,9 @@ end
 function ns.IsOnline(key)
     if key == myKey then return true end
     -- Heard from them in the last 10 minutes: online, even if the roster hasn't caught up yet.
-    local p = ns.peers[key]
+    local p = ns.PeerOf(key)
     if p and GetTime() - p.seen < 600 then return true end
-    local r = ns.roster[key]
+    local r = ns.RosterOf(key)
     return r ~= nil and r.online == true
 end
 
@@ -300,7 +345,11 @@ local function ResultName(code)
     return resultNames[code] or ("code " .. tostring(code))
 end
 
+local recentSent, recentCount = {}, 0
 local function RawSend(msg)
+    recentCount = recentCount + 1
+    if recentCount > 300 then wipe(recentSent); recentCount = 0 end
+    recentSent[msg] = GetTime()
     local ok, r = pcall(SendAddon, PREFIX, msg, "GUILD")
     if not ok then return false, "error: " .. tostring(r) end
     if IsSecret(r) or r == nil or r == true then return true end
@@ -375,7 +424,15 @@ local function ProcessQueue()
             holdUntil = now + wait
             ns.stats.failed = ns.stats.failed + 1
             ns.lastSendError = why
-            ns.Log("Send FAILED (%s), retrying in %ds: %s", tostring(why), wait, Describe(item.msg))
+            item.fails = (item.fails or 0) + 1
+            if item.fails >= 3 and not tostring(why):find("Throttle") then
+                -- the game rejects this one message: skip it so it doesn't block everything behind it
+                tremove(q, 1)
+                if item.done then queuedData[item.done] = nil end
+                ns.Log("Send FAILED (%s) 3 times - skipped: %s", tostring(why), Describe(item.msg))
+            else
+                ns.Log("Send FAILED (%s), retrying in %ds: %s", tostring(why), wait, Describe(item.msg))
+            end
             return
         end
     end
@@ -704,6 +761,7 @@ end
 ---------------------------------------------------------------------------
 local incoming = {}   -- [char^prof^ts] = { parts = {}, n = 0, t = started, last = last part }
 local seenQ = {}      -- [char^prof] = GetTime() when anyone last asked for it
+local annAsked = {}  -- [char] = { at = last "please announce", list = their L, tries = n, answered = bool }
 local wanted = {}     -- [char^prof] = { ts = newest announced, asked = GetTime(), tries = n }
 local lastRollReply = -100
 
@@ -775,6 +833,7 @@ end
 -- Ask again for transfers that never finished (a lost message, the sender logging off...).
 local function CheckRequests()
     local now = GetTime()
+    if ns.CheckAnnounces then ns.CheckAnnounces() end
     for key, w in pairs(wanted) do
         if w.asked and now - w.asked > REQUEST_TIMEOUT then
             local flowing = false
@@ -827,9 +886,23 @@ end
 handlers.V = function(sender, char, prof, ts, skill, max)
     ts, skill, max = tonumber(ts), tonumber(skill), tonumber(max)
     if not char or char == "" or not prof or prof == "" or not ts or DB.mine[char] then return end
+    if char == sender then
+        local old = {}
+        for k, oc in pairs(DB.chars) do
+            if k ~= char and not DB.mine[k] and oc.owner == sender
+                and sender:sub(1, #k + #SURNAME_SEP) == k .. SURNAME_SEP then old[#old + 1] = k end
+        end
+        for _, k in ipairs(old) do
+            DB.chars[k] = nil
+            ns.Log("%s now shares under their full name - dropped the old copy '%s'", sender, k)
+            RefreshUISoon()
+        end
+    end
     local c = ns.GetChar(char, true)
     c.guild = ns.guild or CurrentGuild() or c.guild
     c.owner = sender
+    local asked = annAsked[char]
+    if asked and asked.tries > 0 then asked.answered = true end
     local p = c.profs[prof]
     if p and p.ts and p.ts >= ts then
         if p.ts == ts and skill and max and (p.skill ~= skill or p.max ~= max) then
@@ -860,29 +933,12 @@ handlers.Q = function(sender, char, prof, ts, partList)
     end
 end
 
-local annAsked = {}
 
-handlers.A = function(sender, char)
-    if not char or char == "" then return end
-    if DB.mine[char] then
-        local c = DB.chars[char]
-        if c then for prof in pairs(c.profs) do Announce(char, prof) end end
-    else
-        -- someone else already asked; their answer reaches us too
-        local a = annAsked[char]
-        if a then a.at = GetTime() else annAsked[char] = { at = GetTime(), list = "" } end
-    end
-end
-
-handlers.L = function(sender, char, list)
-    if not char or DB.mine[char] or not list or list == "" then return end
+-- Professions in their L list that we have no data for and aren't fetching.
+local function UnknownProfs(char, list)
     local c = DB.chars[char]
     local profs = c and c.profs or {}
-    local have = {}
-    for prof in list:gmatch("[^,]+") do have[#have + 1] = prof end
-    -- Does the list name a profession we have nothing for (and aren't already fetching)?
-    local missing = false
-    for _, h in ipairs(have) do
+    for h in list:gmatch("[^,]+") do
         local known = false
         for prof in pairs(profs) do if SameProf(prof, h) then known = true; break end end
         if not known then
@@ -891,19 +947,60 @@ handlers.L = function(sender, char, list)
                 if wc == char and SameProf(wp, h) then known = true; break end
             end
         end
-        if not known then missing = true; break end
+        if not known then return true end
     end
-    if missing then
+    return false
+end
+
+local function AskAnnounce(char)
+    local a = annAsked[char]
+    if not a or a.answered or not UnknownProfs(char, a.list) then return end
+    a.tries = a.tries + 1
+    a.at = GetTime()
+    ns.Log("%s lists professions we have nothing for - asking them to announce (try %d)", char, a.tries)
+    QueueCtrl("A^" .. char)
+end
+
+-- Called from CheckRequests: ask again if the question or the answer got lost.
+function ns.CheckAnnounces()
+    local now = GetTime()
+    for char, a in pairs(annAsked) do
+        if not a.answered and a.tries > 0 and a.tries < 4 and now - a.at > 45 then AskAnnounce(char) end
+    end
+end
+
+handlers.A = function(sender, char)
+    if not char or char == "" then return end
+    if DB.mine[char] then
+        local c = DB.chars[char]
+        if c then for prof in pairs(c.profs) do Announce(char, prof) end end
+    else
+        -- someone else asked; the answer reaches us too, so don't ask as well
+        local a = annAsked[char]
+        if a then a.at = GetTime() end
+    end
+end
+
+handlers.L = function(sender, char, list)
+    if not char or DB.mine[char] or not list or list == "" then return end
+    local c = DB.chars[char]
+    local have = {}
+    for prof in list:gmatch("[^,]+") do have[#have + 1] = prof end
+    if UnknownProfs(char, list) then
         local a = annAsked[char]
         local now = GetTime()
-        -- Ask once; ask again only if their list changed or a good while has passed.
-        if not a or (a.list ~= list and now - a.at > 30) or now - a.at > 1800 then
-            annAsked[char] = { at = now, list = list }
-            Debounce("ann:" .. char, 2 + math.random() * 4, function()
+        -- New list, or a long time since we last asked: start over.
+        if not a or a.list ~= list or now - a.at > 1800 then
+            a = { at = now, list = list, tries = 0, answered = false }
+            annAsked[char] = a
+            -- Wait a bit: their V usually follows right after the L.
+            Debounce("ann:" .. char, 8 + math.random() * 6, function()
                 local b = annAsked[char]
-                if b and b.at > now then return end -- someone else asked meanwhile
-                ns.Log("%s lists professions we don't have - asking them to announce", char)
-                QueueCtrl("A^" .. char)
+                if b and b.tries == 0 and b.at > now then
+                    b.tries = 1 -- someone else asked meanwhile; check back later
+                    return
+                end
+                AskAnnounce(char)
             end)
         end
     end
@@ -971,7 +1068,16 @@ local function OnAddonMessage(prefix, msg, channel, sender)
     if prefix ~= PREFIX or channel ~= "GUILD" or type(msg) ~= "string" then return end
     sender = NormalizeName(sender)
     if not sender then return end
-    if sender == myKey then
+    -- (only messages about my own character count: nobody else sends those, so a guildmate
+    -- with the same first name is never mistaken for me)
+    if sender ~= myKey and sender ~= ns.echoName and not ns.lastEcho and myFirst and recentSent[msg]
+        and GetTime() - recentSent[msg] < 30 and sender:sub(1, #myFirst) == myFirst
+        and msg:find("^" .. myKey .. "^", 1, true) then
+        -- this is our own message, the game just spells our name differently than UnitName does
+        ns.echoName = sender
+        ns.Log("My name on the guild channel is '%s' (expected '%s')", sender, tostring(myKey))
+    end
+    if sender == myKey or sender == ns.echoName then
         -- The game hands our own guild messages back to us: proof the channel works.
         if not ns.lastEcho then ns.Log("Guild addon channel works (heard my own message)") end
         ns.lastEcho = GetTime()
@@ -1081,7 +1187,8 @@ local function OnLogin()
     for _, line in ipairs(earlyLog) do DB.log[#DB.log + 1] = line end
     wipe(earlyLog)
 
-    myKey = NormalizeName(UnitName("player")) or "Unknown"
+    myKey, myFirst = ReadMyName()
+    myKey = myKey or "Unknown"
     -- older saves used "Name-Server" keys (or "Name-" on Forever): fold them into plain names
     for _, tbl in ipairs({ DB.chars, DB.mine }) do
         local old = {}
@@ -1094,6 +1201,14 @@ local function OnLogin()
             tbl[key] = nil
         end
     end
+    -- 1.2.0 and older saved this character under its first name only: move it to the full name
+    if myFirst and myFirst ~= myKey and DB.mine[myFirst] then
+        if DB.chars[myKey] == nil then DB.chars[myKey] = DB.chars[myFirst] end
+        DB.chars[myFirst] = nil
+        DB.mine[myFirst] = nil
+        ns.Log("Moved my data from '%s' to my full name '%s'", myFirst, myKey)
+    end
+    if DB.chars[myKey] then DB.chars[myKey].owner = nil end
     DB.mine[myKey] = true
 
     local build, _, _, iface = "?", nil, nil, "?"

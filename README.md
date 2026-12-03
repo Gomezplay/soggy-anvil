@@ -17,6 +17,7 @@ Share which profession recipes you know with your guild, and look up who can cra
   - Sidebar: switch between Recipes and Members, or pick a profession.
   - Hover a recipe to see everyone who can craft it.
   - Click a recipe to whisper an online crafter; Shift-click to link it in chat.
+  - In Members, click someone to see all their recipes. Click the name tag (or Backspace) to see everyone again.
 
 ## Commands
 - `/anvil` - open/close the window
@@ -35,7 +36,8 @@ It sends quietly in the background (about one message per second) and pauses in 
 If a message gets lost, it asks again for just the missing pieces. Every ~10 minutes everyone repeats a short
 "here's what I have", so anything missed gets picked up later.
 
-1.2 works together with 1.1: both versions share recipes with each other.
+Characters are saved under their full name ("Name Surname" on WoW Forever), matching the guild list.
+Newer versions keep working with 1.1 and 1.2, but everyone should run the latest version.
 
 ## For developers
 Want to add something? Go for it - it's MIT licensed.

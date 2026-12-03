@@ -127,6 +127,8 @@ local frame, searchBox, placeholder, onlineToggle, countText, emptyText, subtitl
 local navButtons, profButtons, rows = {}, {}, {}
 local entries = {}
 local profFilter          -- nil = all professions
+local memberFilter        -- a character key: Recipes view shows only their recipes
+local memberChip          -- the "Name  x" tag in the search box while memberFilter is set
 local mode = "recipes"    -- or "members"
 local entriesMode = "recipes" -- the view the current list was built for
 local onlineOnly = false
@@ -138,12 +140,13 @@ local updatingSlider = false
 ---------------------------------------------------------------------------
 local function ShortName(key)
     if type(key) ~= "string" then return "?" end
+    if ns.FullName then key = ns.FullName(key) or key end
     if Ambiguate then return Ambiguate(key, "guild") end
     return key:match("^[^-]+") or key
 end
 
 local function ClassOf(key)
-    local r = ns.roster[key]
+    local r = ns.RosterOf(key)
     if r and r.class then return r.class end
     if key == ns.MyKey() then return select(2, UnitClass("player")) end
     local c = ns.DB().chars[key]
@@ -189,8 +192,14 @@ end
 ---------------------------------------------------------------------------
 local function BuildRecipeEntries(q)
     local agg, list = {}, {}
-    for _, v in ipairs(ns.VisibleChars()) do
-        if not onlineOnly or ns.IsOnline(v.key) then
+    local chars = ns.VisibleChars()
+    if memberFilter then
+        chars = {}
+        local c = ns.DB().chars[memberFilter]
+        if c then chars[1] = { key = memberFilter, c = c } end
+    end
+    for _, v in ipairs(chars) do
+        if memberFilter or not onlineOnly or ns.IsOnline(v.key) then
             for prof, p in pairs(v.c.profs) do
                 if not profFilter or profFilter == prof then
                     for _, tok in ipairs(p.recipes or {}) do
@@ -216,7 +225,7 @@ local function BuildRecipeEntries(q)
 
     for _, e in ipairs(list) do
         local ok = Matches(q, e.name, e.prof)
-        if not ok then
+        if not ok and not memberFilter then
             for _, key in ipairs(e.crafters) do
                 if ShortName(key):lower():find(q, 1, true) then ok = true; break end
             end
@@ -253,7 +262,7 @@ local function BuildMemberEntries(q)
     end
     if not profFilter then
         local listed = {}
-        for _, e in ipairs(entries) do listed[e.key] = true end
+        for _, e in ipairs(entries) do listed[e.key] = true; listed[ns.FullName(e.key)] = true end
         for _, name in ipairs(ns.ActivePeers()) do
             if not listed[name] and (not onlineOnly or ns.IsOnline(name)) and Matches(q, ShortName(name)) then
                 entries[#entries + 1] = { key = name, c = { profs = {} }, profs = {}, noData = true }
@@ -319,7 +328,7 @@ local function UpdateRows()
                     row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 end
                 row.name:SetText(ColoredName(e.key))
-                local peer = ns.peers[e.key]
+                local peer = ns.PeerOf(e.key)
                 local sub = ns.IsOnline(e.key) and "|cff5fd35fOnline|r" or "Offline"
                 if e.key == ns.MyKey() then
                     sub = sub .. "  |c" .. MUTED_HEX .. "(you)|r"
@@ -396,7 +405,7 @@ local function RowOnEnter(self)
             GameTooltip:AddLine("Has The Soggy Anvil but hasn't shared recipes yet.", 1, 1, 1, true)
             GameTooltip:AddLine("They need to open their profession windows once.", 0.8, 0.8, 0.8, true)
         end
-        local peer = ns.peers[e.key]
+        local peer = ns.PeerOf(e.key)
         if peer then
             GameTooltip:AddLine("The Soggy Anvil v" .. peer.version, 0.6, 0.6, 0.6)
         end
@@ -431,11 +440,32 @@ local function RowOnClick(self)
         end
         ns.Print("Nobody who knows " .. e.name .. " is online right now.")
     else
-        mode = "recipes"
-        offset = 0
-        searchBox:SetText(ShortName(e.key))
-        ns.RefreshUI()
+        if e.noData then
+            ns.Print(ShortName(e.key) .. " has The Soggy Anvil but hasn't shared any recipes yet. "
+                .. "They need to open each profession window once.")
+            return
+        end
+        ns.ShowMember(e.key)
     end
+end
+
+-- Recipes view, only this member's recipes (all professions).
+function ns.ShowMember(key)
+    if not frame then return end
+    memberFilter = key
+    mode = "recipes"
+    profFilter = nil
+    offset = 0
+    searchBox:SetText("")
+    searchBox:ClearFocus()
+    ns.RefreshUI()
+end
+
+local function ClearMember()
+    if not memberFilter then return end
+    memberFilter = nil
+    offset = 0
+    ns.RefreshUI()
 end
 
 ---------------------------------------------------------------------------
@@ -621,11 +651,11 @@ local function CreateUI()
 
     navButtons.recipes = NavButton(sidebar, "Interface\\Icons\\INV_Misc_Book_09", "Recipes")
     navButtons.recipes:SetPoint("TOPLEFT", viewLabel, "BOTTOMLEFT", -2, -6)
-    navButtons.recipes:SetScript("OnClick", function() mode = "recipes"; offset = 0; ns.RefreshUI() end)
+    navButtons.recipes:SetScript("OnClick", function() mode = "recipes"; memberFilter = nil; offset = 0; ns.RefreshUI() end)
 
     navButtons.members = NavButton(sidebar, "Interface\\Icons\\INV_Misc_Head_Human_01", "Members")
     navButtons.members:SetPoint("TOPLEFT", navButtons.recipes, "BOTTOMLEFT", 0, 0)
-    navButtons.members:SetScript("OnClick", function() mode = "members"; offset = 0; ns.RefreshUI() end)
+    navButtons.members:SetScript("OnClick", function() mode = "members"; memberFilter = nil; offset = 0; ns.RefreshUI() end)
 
     profLabel = SectionLabel(sidebar, "PROFESSIONS")
     profLabel:SetPoint("TOPLEFT", navButtons.members, "BOTTOMLEFT", 2, -14)
@@ -661,6 +691,34 @@ local function CreateUI()
         offset = 0
         ns.Debounce("search", 0.15, ns.RefreshUI)
     end)
+    memberChip = CreateFrame("Button", nil, searchBox)
+    memberChip:SetHeight(20)
+    memberChip:SetPoint("LEFT", 26, 0)
+    Tex(memberChip, "BACKGROUND", C.selected):SetAllPoints()
+    Border(memberChip, C.gold)
+    memberChip.label = Text(memberChip, 11, C.gold)
+    memberChip.label:SetPoint("LEFT", 7, 0)
+    memberChip.x = Text(memberChip, 11, C.muted)
+    memberChip.x:SetPoint("RIGHT", -6, 0)
+    memberChip.x:SetText("x")
+    memberChip:SetScript("OnClick", ClearMember)
+    memberChip:SetScript("OnEnter", function(self)
+        self.x:SetTextColor(1, 0.4, 0.4)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:SetText("Showing only this member's recipes")
+        GameTooltip:AddLine("Click to show everyone again", 0.7, 0.7, 0.7)
+        GameTooltip:Show()
+    end)
+    memberChip:SetScript("OnLeave", function(self)
+        self.x:SetTextColor(C.muted[1], C.muted[2], C.muted[3])
+        GameTooltip:Hide()
+    end)
+    memberChip:Hide()
+    searchBox:HookScript("OnKeyDown", function(self, key)
+        -- Backspace in an empty search box removes the member tag
+        if key == "BACKSPACE" and memberFilter and self:GetText() == "" then ClearMember() end
+    end)
+
     searchBox:SetScript("OnEditFocusGained", function(self) self:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
     searchBox:SetScript("OnEditFocusLost", function(self) self:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
     searchBox:SetScript("OnEscapePressed", searchBox.ClearFocus)
@@ -795,6 +853,8 @@ function ns.UpdateStatus()
         statusText:SetText(("|cffffc75cSharing with guild...|r  %d messages left"):format(q))
     elseif ns.LinkState() == "waiting" then
         statusText:SetText("Listening for guildmates with The Soggy Anvil...   Type /anvil status for details")
+    elseif mode == "recipes" and memberFilter then
+        statusText:SetText("Showing " .. ShortName(memberFilter) .. "'s recipes   -   Click the name tag (or Backspace) to see everyone")
     elseif mode == "recipes" then
         statusText:SetText("Click a recipe to whisper a crafter   -   Shift-click to link it   -   Hover to see everyone")
     else
@@ -808,6 +868,21 @@ function ns.RefreshUI()
     local q = (searchBox:GetText() or ""):lower():match("^%s*(.-)%s*$")
 
     entriesMode = mode
+    if memberFilter and (mode ~= "recipes" or not ns.DB().chars[memberFilter]) then memberFilter = nil end
+    if memberFilter then
+        memberChip.label:SetText(ShortName(memberFilter))
+        local w = math.min(200, (memberChip.label:GetStringWidth() or 80) + 28)
+        memberChip:SetWidth(w)
+        memberChip:Show()
+        searchBox:SetTextInsets(28 + w + 6, 8, 0, 0)
+        placeholder:SetText("Search " .. ShortName(memberFilter) .. "'s recipes...")
+        placeholder:SetPoint("LEFT", 28 + w + 6, 0)
+    else
+        memberChip:Hide()
+        searchBox:SetTextInsets(28, 8, 0, 0)
+        placeholder:SetText("Search recipes, members, professions...")
+        placeholder:SetPoint("LEFT", 28, 0)
+    end
     if mode == "recipes" then
         BuildRecipeEntries(q)
         countText:SetText(("%d recipes"):format(#entries))
@@ -825,6 +900,7 @@ function ns.ShowUI(search)
     frame:Show()
     if search then
         mode = "recipes"
+        memberFilter = nil
         offset = 0
         searchBox:SetText(search)
     end
