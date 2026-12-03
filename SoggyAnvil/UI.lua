@@ -6,7 +6,7 @@ local ADDON, ns = ...
 ---------------------------------------------------------------------------
 -- Look & layout
 ---------------------------------------------------------------------------
-local W, H = 800, 530
+local W, H = 920, 530
 local HEADER_H, SIDEBAR_W = 52, 186
 local ROW_H, ROWS = 28, 14
 local LIST_TOP = HEADER_H + 54
@@ -125,13 +125,13 @@ ns.Skin = { C = C, Tex = Tex, Border = Border, Text = Text, FlatButton = FlatBut
 ---------------------------------------------------------------------------
 -- State
 ---------------------------------------------------------------------------
-local frame, searchBox, placeholder, onlineToggle, countText, emptyText, subtitle, statsText, statusText, slider
+local frame, searchBox, placeholder, onlineToggle, countText, emptyText, subtitle, statusText, slider
 local navButtons, profButtons, rows = {}, {}, {}
 local entries = {}
 local profFilter          -- nil = all professions
 local memberFilter        -- a character key: Recipes view shows only their recipes
 local memberChip          -- the "Name  x" tag in the search box while memberFilter is set
-local mode = "recipes"    -- or "members"
+local mode = "recipes"    -- or "members", "orders", "stock", "events", "wishes"
 local entriesMode = "recipes" -- the view the current list was built for
 local onlineOnly = false
 local offset = 0
@@ -287,7 +287,7 @@ local function BuildMemberEntries(q)
             end
             table.sort(profs)
             if #profs > 0 then
-                local ok = Matches(q, ShortName(v.key))
+                local ok = Matches(q, ShortName(v.key), table.concat(ns.AttunedNames and ns.AttunedNames(v.c) or {}, " "))
                 if not ok then
                     for _, prof in ipairs(profs) do
                         if prof:lower():find(q, 1, true) then ok = true; break end
@@ -330,11 +330,119 @@ local function BuildOrderEntries(q)
     end
 end
 
+local function BuildStockEntries(q)
+    for _, e in ipairs(ns.StockList and ns.StockList() or {}) do
+        local ok = Matches(q, e.name)
+        if not ok then
+            for _, h in ipairs(e.holders) do
+                if ShortName(h.key):lower():find(q, 1, true) then ok = true; break end
+            end
+        end
+        if ok and (not onlineOnly or (function()
+            for _, h in ipairs(e.holders) do if ns.IsOnline(h.key) then return true end end
+        end)()) then
+            entries[#entries + 1] = { stock = e }
+        end
+    end
+end
+
+local function BuildEventEntries(q)
+    for _, ev in ipairs(ns.EventList and ns.EventList() or {}) do
+        if Matches(q, ev.title, ns.OrderName(ev.from)) then entries[#entries + 1] = { event = ev } end
+    end
+end
+
+-- The Help view: { section, { { what, short description, longer tooltip text }, ... } }
+-- A "what" starting with / is a command: clicking it puts it in the chat box (up to any <placeholder>).
+local HELP = {
+    { "Getting started", {
+        { "Open each profession window", "shares your recipes with the guild (do it on every character)",
+          "Open them again after learning new recipes. Your guildmates need The Soggy Anvil too." },
+        { "/anvil", "open or close this window", "The anvil button on the minimap does the same. Drag it to move it." },
+        { "/anvil search <text>", "open the window and search for a recipe, member or profession" },
+        { "/anvil help", "this page" },
+    } },
+    { "Recipes and members", {
+        { "Click a recipe", "whisper someone online who can craft it (the item is linked)" },
+        { "Right-click a recipe", "order it: how many, from whom, a note and a price" },
+        { "Shift-click a recipe", "link it in chat" },
+        { "Hover a recipe", "who can craft it, their cooldowns, and the materials you have" },
+        { "Members: click someone", "show all their recipes (Backspace or the name tag to go back)" },
+        { "Members: search Onyxia", "lists who is attuned (Molten Core, BWL, Naxxramas, keys...)",
+          "Attunements are detected automatically. Hover a member to see theirs." },
+    } },
+    { "Orders", {
+        { "/anvil orders", "open the Orders tab: waiting on you, your queue, your orders, guild orders" },
+        { "/anvil need 20 <item>", "ask the guild for materials (shift-click the item)",
+          "Anyone can accept it and mail it to you. You can also right-click an item in the Stock tab." },
+        { "Accept, Crafted, Mailed", "the crafter's steps; the buyer clicks Got it when it arrives" },
+        { "Paid", "mark an order as paid (the crafter can click Unpaid to undo)",
+          "If the order has a price, the mailbox panel has a \"pay\" row that fills in the gold. Sending it marks the order paid." },
+        { "The mailbox panel", "open Send Mail and click a row: name, subject and items are filled in",
+          "It lists what to mail for your orders: crafted items, materials for a crafter, and payments. Press Send yourself." },
+    } },
+    { "Stock (guild bank)", {
+        { "/anvil stock on", "share this character's bags and bank with the guild",
+          "Open the bank once so it's included. Soulbound items are left out. Great for bank alts." },
+        { "/anvil stock off", "stop sharing this character's items" },
+        { "/anvil stock", "show the Stock tab and whether this character shares" },
+    } },
+    { "Events", {
+        { "/anvil event fri 20:00 Molten Core", "post an event (today, tomorrow, mon..sun or 2026-12-05)",
+          "Leave the day out for today (or tomorrow if that time has passed). Everyone signs up in the Events tab." },
+        { "Tank, Heal, DPS, Can't", "sign up in the Events tab (click another role to change)",
+          "You get a reminder 15 minutes before. The organizer can Cancel the event." },
+        { "/anvil events", "open the Events tab" },
+    } },
+    { "Wishlist", {
+        { "/anvil wish <recipe>", "ask for someone in the guild to learn a recipe",
+          "The Wishlist tab shows \"known by ...\" as soon as someone sharing recipes has it." },
+        { "/anvil wish", "open the Wishlist tab" },
+    } },
+    { "If something doesn't sync", {
+        { "/anvil sync", "ask everyone online for fresh data" },
+        { "/anvil status", "is sending working, and who has the addon (and which version)" },
+        { "/anvil log 30", "the last sync events" },
+        { "/anvil debug", "show sync events in chat as they happen (type it again to stop)" },
+        { "/anvil clear", "forget all guildmates' data and fetch it again" },
+        { "/anvil minimap", "show or hide the minimap button" },
+    } },
+}
+
+local helpCollapsed = {} -- [section title] = true; click a header to fold it (searching shows everything)
+
+local function BuildHelpEntries(q)
+    for _, sec in ipairs(HELP) do
+        local shown = {}
+        for _, h in ipairs(sec[2]) do
+            if Matches(q, h[1], h[2], h[3], sec[1]) then shown[#shown + 1] = { help = h } end
+        end
+        if #shown > 0 then
+            local collapsed = q == "" and helpCollapsed[sec[1]] or false
+            entries[#entries + 1] = { header = sec[1], key = "help:" .. sec[1], count = #shown,
+                helpSection = sec[1], collapsed = collapsed }
+            if not collapsed then
+                for _, e in ipairs(shown) do entries[#entries + 1] = e end
+            end
+        end
+    end
+end
+
+local function BuildWishEntries(q)
+    for _, x in ipairs(ns.WishList and ns.WishList() or {}) do
+        if Matches(q, x.w.text, ns.OrderName(x.w.from)) then entries[#entries + 1] = { wish = x.w, learned = x.learned } end
+    end
+end
+
 -- Identity of a row, so a refresh can keep the same row at the top of the list.
 local function EntryId(e)
     if not e then return nil end
     if e.header then return "h:" .. e.key end
     if e.o then return "o:" .. e.o.id end
+    if e.stock then return "s:" .. e.stock.id end
+    if e.event then return "e:" .. e.event.id end
+    if e.wish then return "w:" .. e.wish.id end
+    if e.help then return "?:" .. e.help[1] end
     if e.crafters then return "r:" .. e.prof .. "" .. tostring(e.name) end
     return "m:" .. tostring(e.key)
 end
@@ -357,6 +465,78 @@ end
 ---------------------------------------------------------------------------
 local function MaxOffset() return math.max(0, #entries - ROWS) end
 
+local function TextWidth(fs)
+    if (fs:GetText() or "") == "" then return 0 end
+    return fs.GetUnboundedStringWidth and fs:GetUnboundedStringWidth() or fs:GetStringWidth()
+end
+
+-- Share a row's width out by what its texts need: the name first (cut last), the status word in full,
+-- and the details on the right get the rest (they keep at least 160px, and their tooltip has everything).
+local function FitRow(row)
+    local total = row:GetWidth()
+    if not total or total < 200 then total = W - SIDEBAR_W - 40 end
+    for _, b in ipairs(row.acts) do
+        if b:IsShown() then total = total - b:GetWidth() - 4 end
+    end
+    total = total - 40 - 10 -- icon + gaps on the left, margin on the right
+    row.name:SetWidth(0); row.sub:SetWidth(0) -- 0 = unconstrained, so they measure their full text
+    local subW = math.min(TextWidth(row.sub), 150)
+    if subW > 0 and entriesMode == "orders" then subW = math.max(subW, 66) end -- room for the progress pips
+    local rightKeep = math.min(TextWidth(row.right), 160)
+    local nameW = math.min(TextWidth(row.name) + 4, total - subW - 16 - rightKeep)
+    row.name:SetWidth(math.max(80, nameW))
+    row.sub:SetWidth(math.max(1, subW + 2))
+end
+
+-- Right-aligned row buttons: acts = { { label, function }, ... } (at most 4).
+local function ShowActions(row, acts)
+    local last
+    for k, btn in ipairs(row.acts) do
+        local a = acts[k]
+        if a then
+            btn.label:SetText(a[1])
+            btn.run = a[2]
+            btn:ClearAllPoints()
+            if last then btn:SetPoint("RIGHT", last, "LEFT", -4, 0) else btn:SetPoint("RIGHT", -6, 0) end
+            btn:Show()
+            last = btn
+        end
+    end
+    if last then row.right:SetPoint("RIGHT", last, "LEFT", -8, 0) end
+end
+
+local function Muted(s) return "|c" .. MUTED_HEX .. s .. "|r" end
+
+-- The game's rarity color for an item ("|cff1eff00" for green...), or nil if it isn't known (yet).
+local function QualityHex(item)
+    if not item then return nil end
+    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    local ok, _, _, q = pcall(fn or function() end, item)
+    if not ok or type(q) ~= "number" then
+        -- not loaded yet: ask the server; GET_ITEM_INFO_RECEIVED redraws the list
+        if type(item) == "number" and C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, item) end
+        return nil
+    end
+    local c = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
+    if c and c.hex then return c.hex end
+    local qc = (C_Item and C_Item.GetItemQualityColor) or GetItemQualityColor
+    local ok2, _, _, _, hex = pcall(qc or function() end, q)
+    if ok2 and type(hex) == "string" then return "|c" .. hex end
+end
+
+-- `text` in the rarity color of `item` (an item ID); recipes pass what they make, else their name.
+local function InRarity(text, item, byName)
+    local hex = QualityHex(item) or (byName and QualityHex(byName))
+    return hex and (hex .. text .. "|r") or text
+end
+
+-- What an order or recipe makes, as an item ID (nil for enchants and the like).
+local function ProductOf(recipe, mats)
+    if type(recipe) ~= "number" then return nil end
+    if mats then return recipe end
+    return ns.RecipeProduct(recipe)
+end
+
 local function UpdateRows()
     if not frame then return end
     offset = math.max(0, math.min(offset, MaxOffset()))
@@ -370,8 +550,10 @@ local function UpdateRows()
             row:Hide()
         else
             row.stripe:SetShown((i + offset) % 2 == 0)
-            row.act1:Hide(); row.act2:Hide()
+            for _, b in ipairs(row.acts) do b:Hide() end
+            row.right:SetPoint("LEFT", row.sub, "RIGHT", 8, 0)
             row.right:SetPoint("RIGHT", -10, 0)
+            row.right:SetJustifyH("RIGHT")
             row.icon:Show(); row.isHeader = nil
             for _, pip in ipairs(row.pips) do pip:Hide() end
             row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 0)
@@ -380,17 +562,19 @@ local function UpdateRows()
                 row.isHeader = true
                 row.stripe:Hide()
                 row.icon:Hide()
-                row.name:SetText(("|cffffc75c%s|r  |c%s(%d)|r"):format(e.header:upper(), MUTED_HEX, e.count))
+                local fold = e.helpSection and (e.collapsed and "|cffffc75c+|r  " or "|cffffc75c-|r  ") or ""
+                row.name:SetText(("%s|cffffc75c%s|r  |c%s(%d)|r"):format(fold, e.header:upper(), MUTED_HEX, e.count))
                 row.sub:SetText("")
                 row.right:SetText("")
             elseif entriesMode == "orders" then
                 local o = e.o
-                local id = type(o.recipe) == "number" and o.recipe or nil
-                row.icon.icon:SetTexture((id and ns.RecipeIcon(id)) or ProfIcon(o.prof))
+                row.icon.icon:SetTexture(ns.OrderIcon(o) or ProfIcon(o.prof))
                 row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 local pos = (e.section == "queue") and ns.QueuePosition(o)
                 local prefix = pos and ("|cffffc75c#%d|r  "):format(pos) or ""
-                row.name:SetText(("%s|cffffc75c%dx|r %s"):format(prefix, o.qty or 1, ns.OrderItemName(o)))
+                local itemName = ns.OrderItemName(o)
+                row.name:SetText(("%s|cffffc75c%dx|r %s"):format(prefix, o.qty or 1,
+                    InRarity(itemName, ProductOf(o.recipe, ns.IsMatsOrder(o)), itemName)))
                 -- status word + a 4-step progress bar under it (ordered, accepted, crafted, mailed)
                 local st = ORDER_STATUS[o.status] or { o.status, MUTED_HEX }
                 row.sub:SetText("|c" .. st[2] .. st[1] .. "|r")
@@ -416,29 +600,107 @@ local function UpdateRows()
                     local who = (o.by ~= "" and o.by) or o.to
                     parts[1] = ColoredName(o.from) .. " |c" .. MUTED_HEX .. "->|r " ..
                         (who == "" and ("|c" .. MUTED_HEX .. "anyone|r") or (ns.SameChar(who, me) and "you" or ColoredName(who)))
-                    if e.canDo then parts[#parts + 1] = "|cff5fd35fyou can craft it|r" end
+                    if e.canDo then parts[#parts + 1] = ns.IsMatsOrder(o) and "|cff5fd35fyou have it|r" or "|cff5fd35fyou can craft it|r" end
+                end
+                local price = (o.price or 0) > 0 and (ns.MoneyText(o.price) .. " ") or ""
+                if o.by ~= "" and o.status ~= "cancelled" then
+                    parts[#parts + 1] = o.paid and ("|cff5fd35f" .. price .. "paid|r") or Muted(price .. "not paid")
+                elseif price ~= "" then
+                    parts[#parts + 1] = "|cffffc75c" .. ns.MoneyText(o.price) .. "|r"
                 end
                 parts[#parts + 1] = "|c" .. MUTED_HEX .. Ago(o.placed) .. "|r"
                 row.right:SetText(table.concat(parts, "  |c" .. MUTED_HEX .. "-|r  "))
-                local acts = ns.OrderActions(o)
-                local last
-                for k, btn in ipairs({ row.act1, row.act2 }) do
-                    local a = acts[k]
-                    if a then
-                        btn.label:SetText(a[1])
-                        btn.orderId, btn.newStatus = o.id, a[2]
-                        btn:ClearAllPoints()
-                        if last then btn:SetPoint("RIGHT", last, "LEFT", -4, 0) else btn:SetPoint("RIGHT", -6, 0) end
-                        btn:Show()
-                        last = btn
+                local acts = {}
+                for _, a in ipairs(ns.OrderActions(o)) do
+                    local id, status = o.id, a[2]
+                    acts[#acts + 1] = { a[1], function()
+                        if status == "paid" or status == "unpaid" then ns.SetOrderPaid(id, status == "paid")
+                        else ns.SetOrderStatus(id, status) end
+                    end }
+                end
+                ShowActions(row, acts)
+            elseif entriesMode == "stock" then
+                local s = e.stock
+                row.icon.icon:SetTexture(ns.ItemIcon(s.id) or DEFAULT_ICON)
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText(InRarity(s.name, s.id))
+                row.sub:SetText(("|cffffc75c%d|r in the guild"):format(s.total))
+                local names = {}
+                for j = 1, math.min(3, #s.holders) do
+                    names[j] = ColoredName(s.holders[j].key) .. Muted(" " .. s.holders[j].n)
+                end
+                local txt = table.concat(names, Muted(",") .. " ")
+                if #s.holders > 3 then txt = txt .. "  " .. Muted("+" .. (#s.holders - 3)) end
+                row.right:SetText(txt)
+                local entry = e
+                ShowActions(row, { { "Request", function() ns.OpenStockRequest(entry) end } })
+            elseif entriesMode == "events" then
+                local ev = e.event
+                local me = ns.MyKey()
+                row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_Note_06")
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                local cancelled = ev.state == "cancelled"
+                row.name:SetText(cancelled and Muted(ev.title .. "  (cancelled)") or ev.title)
+                local started = ev.when <= ((ns.GetServerTime and ns.GetServerTime()) or time())
+                row.sub:SetText(started and Muted("started " .. date("%H:%M", ev.when)) or ("|cffffc75c" .. date("%a %d %b %H:%M", ev.when) .. "|r"))
+                local roster = ns.EventRoster(ev)
+                local mine = ev.signups[me]
+                local parts = {
+                    ("%d tank  %d heal  %d dps"):format(#roster.tank, #roster.heal, #roster.dps),
+                    mine and ("you: |cff5fd35f" .. ns.ROLE_NAMES[mine.role] .. "|r") or (not cancelled and "|cffffc75cnot signed up|r" or nil),
+                }
+                row.right:SetText(table.concat(parts, Muted("  -  ")))
+                local acts = {}
+                if not cancelled and not started then
+                    local organizer = ns.SameChar(ev.from, me)
+                    local short = { tank = "Tank", heal = "Heal", dps = "DPS", out = "Can't" }
+                    for _, role in ipairs(ns.EVENT_ROLES) do
+                        if not (mine and mine.role == role) and not (organizer and role == "out") then
+                            local id = ev.id
+                            acts[#acts + 1] = { short[role], function() ns.SignUp(id, role) end }
+                        end
+                    end
+                    if organizer then
+                        local id = ev.id
+                        acts[#acts + 1] = { "Cancel", function() ns.CancelEvent(id) end }
                     end
                 end
-                if last then row.right:SetPoint("RIGHT", last, "LEFT", -8, 0) end
+                ShowActions(row, acts)
+            elseif entriesMode == "wishes" then
+                local w = e.wish
+                row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_Book_11")
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText(w.text)
+                row.sub:SetText(Muted("by ") .. ColoredName(w.from))
+                local txt
+                if e.learned then
+                    local names = {}
+                    for j = 1, math.min(3, #e.learned) do names[j] = ColoredName(e.learned[j]) end
+                    txt = "|cff5fd35fknown by|r " .. table.concat(names, Muted(",") .. " ")
+                else
+                    txt = Muted("nobody knows it yet")
+                end
+                row.right:SetText(txt .. Muted("  -  " .. Ago(w.ts)))
+                if ns.SameChar(w.from, ns.MyKey()) then
+                    local id = w.id
+                    ShowActions(row, { { "Remove", function() ns.RemoveWish(id) end } })
+                end
+            elseif entriesMode == "help" then
+                local h = e.help
+                local cmd = h[1]:sub(1, 1) == "/"
+                row.icon.icon:SetTexture(cmd and "Interface\\Icons\\INV_Misc_Note_01" or "Interface\\Icons\\INV_Misc_QuestionMark")
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText(cmd and ("|cffffc75c" .. h[1] .. "|r") or h[1])
+                row.sub:SetText("")
+                row.right:SetPoint("LEFT", row.name, "RIGHT", 8, 0) -- use the whole width
+                row.right:SetJustifyH("LEFT")
+                row.right:SetText(Muted(h[2]))
             elseif entriesMode == "recipes" then
                 row.icon.icon:SetTexture((e.id and ns.RecipeIcon(e.id)) or ProfIcon(e.prof))
                 row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-                row.name:SetText(e.name)
-                row.sub:SetText(InlineIcon(ProfIcon(e.prof), 11) .. " " .. e.prof)
+                row.name:SetText(InRarity(e.name, ProductOf(e.id), e.name))
+                -- the profession tag only matters when several professions are listed
+                row.sub:SetText(profFilter and "" or (InlineIcon(ProfIcon(e.prof), 11) .. " " .. e.prof))
                 local names = {}
                 for j = 1, math.min(3, #e.crafters) do names[j] = ColoredName(e.crafters[j]) end
                 local s = table.concat(names, "|c" .. MUTED_HEX .. ",|r ")
@@ -474,6 +736,7 @@ local function UpdateRows()
                     row.right:SetText(table.concat(parts, "    "))
                 end
             end
+            FitRow(row)
             row:Show()
         end
     end
@@ -489,7 +752,15 @@ local function UpdateRows()
     -- empty state
     if #entries == 0 then
         local anyData = #ns.VisibleChars() > 0
-        if entriesMode == "orders" and orderFilter then
+        if entriesMode == "stock" then
+            emptyText:SetText("Nothing shared yet.\n\nType /anvil stock on to share a character's bags and bank\n(bank alts!) with the guild. Soulbound items are left out.")
+        elseif entriesMode == "events" then
+            emptyText:SetText("No events coming up.\n\nPost one: /anvil event fri 20:00 Molten Core\n(or today / tomorrow / a date like 2026-12-05)")
+        elseif entriesMode == "wishes" then
+            emptyText:SetText("The wishlist is empty.\n\nWish for a recipe nobody has: /anvil wish Flask of the Titans\nYou'll see it here when someone learns it.")
+        elseif entriesMode == "help" then
+            emptyText:SetText("No help matches your search.")
+        elseif entriesMode == "orders" and orderFilter then
             emptyText:SetText("Nothing here right now.\n\nClick \"All orders\" on the left to see everything.")
         elseif entriesMode == "orders" then
             emptyText:SetText("No craft orders yet.\n\nRight-click any recipe to order it from a guildmate.\nOrders for you show up here, with Accept / Crafted buttons.")
@@ -508,8 +779,53 @@ end
 
 
 
+-- Newer clients rebuild a spell or item tooltip when its data arrives, which wipes any lines added after
+-- SetHyperlink. So our lines go in through the game's own "tooltip built" hooks, every time it's built,
+-- for as long as one of our rows owns the tooltip.
+local tipOwner, tipExtra, tipDone, tipInLink
+
+-- The text of the tooltip's last line: our lines always end with a "Click: ..." hint, so this tells
+-- whether they're still there.
+local function LastLine(tooltip)
+    local fs = _G[(tooltip:GetName() or "") .. "TextLeft" .. tooltip:NumLines()]
+    return fs and fs:GetText()
+end
+
+local function OnTooltipBuilt(tooltip)
+    if tooltip ~= GameTooltip or not tipExtra or tooltip:GetOwner() ~= tipOwner then return end
+    if tipDone and LastLine(tooltip) == tipDone then return end -- our lines are still there
+    tipExtra(tooltip)
+    tipDone = LastLine(tooltip) or true
+    if not tipInLink then tooltip:Show() end -- rebuilt later on: fit the new lines
+end
+
+if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and TooltipDataProcessor.AllTypes then
+    TooltipDataProcessor.AddTooltipPostCall(TooltipDataProcessor.AllTypes, OnTooltipBuilt)
+else
+    for _, script in ipairs({ "OnTooltipSetSpell", "OnTooltipSetItem" }) do
+        if GameTooltip:HasScript(script) then GameTooltip:HookScript(script, OnTooltipBuilt) end
+    end
+end
+
+-- The game's tooltip for `link` ("spell:123", "item:456") with our lines under it: extra(tooltip) adds them.
+-- Without a link (or if the game doesn't know it) the tooltip is `title` plus our lines.
+local function LinkTooltip(owner, link, title, extra)
+    tipOwner, tipExtra, tipDone, tipInLink = owner, extra, nil, true
+    local ok = link and pcall(GameTooltip.SetHyperlink, GameTooltip, link)
+    if not ok then GameTooltip:SetText(title, 1, 1, 1) end
+    if not tipDone then -- no hook ran: plain text, or a client without them
+        extra(GameTooltip)
+        tipDone = LastLine(GameTooltip) or true
+    end
+    tipInLink = false
+    GameTooltip:Show()
+end
+
 local function RowOnEnter(self)
-    if self.isHeader then return end
+    if self.isHeader then
+        if self.entry and self.entry.helpSection then self.hover:Show() end -- foldable: show it's clickable
+        return
+    end
     self.hover:Show()
     self.accent:Show()
     local e = self.entry
@@ -518,13 +834,19 @@ local function RowOnEnter(self)
     if mode == "orders" then
         local o = e.o
         local id = type(o.recipe) == "number" and o.recipe or nil
-        local ok = id and pcall(GameTooltip.SetHyperlink, GameTooltip, "spell:" .. id)
-        if not ok then GameTooltip:SetText(ns.OrderItemName(o), 1, 1, 1) end
+        LinkTooltip(self, id and ((ns.IsMatsOrder(o) and "item:" or "spell:") .. id), ns.OrderItemName(o), function(GameTooltip)
         GameTooltip:AddLine(" ")
         GameTooltip:AddDoubleLine("Amount", tostring(o.qty or 1), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
         GameTooltip:AddDoubleLine("Ordered by", ns.OrderName(o.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
         GameTooltip:AddDoubleLine("Asked", ns.OrderName(o.to), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
         GameTooltip:AddDoubleLine("Status", ns.OrderStatusText(o), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        if (o.price or 0) > 0 then
+            GameTooltip:AddDoubleLine("Price", ns.MoneyText(o.price), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        end
+        if o.by ~= "" then
+            GameTooltip:AddDoubleLine("Paid", o.paid and (ns.OrderName(o.from) .. " has paid") or "Not yet",
+                C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        end
         if o.placed then
             GameTooltip:AddDoubleLine("Placed", date("%Y-%m-%d %H:%M", o.placed), C.gold[1], C.gold[2], C.gold[3], 0.7, 0.7, 0.7)
         end
@@ -534,18 +856,80 @@ local function RowOnEnter(self)
         end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Click: whisper about this order", 0.6, 0.6, 0.6)
+        end)
+        return
+    end
+    if mode == "stock" then
+        local s = e.stock
+        LinkTooltip(self, "item:" .. s.id, s.name, function(GameTooltip)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(("%d in the guild:"):format(s.total), C.gold[1], C.gold[2], C.gold[3])
+        for _, h in ipairs(s.holders) do
+            GameTooltip:AddDoubleLine("  " .. ColoredName(h.key), tostring(h.n), 1, 1, 1, 1, 1, 1)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Click: whisper someone online who has it", 0.6, 0.6, 0.6)
+        GameTooltip:AddLine("Request / right-click: ask for some (it becomes an order)", 0.6, 0.6, 0.6)
+        end)
+        return
+    elseif mode == "events" then
+        local ev = e.event
+        GameTooltip:SetText(ev.title, 1, 1, 1)
+        GameTooltip:AddDoubleLine("When", date("%A %d %B, %H:%M", ev.when), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        GameTooltip:AddDoubleLine("Posted by", ns.OrderName(ev.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        local roster = ns.EventRoster(ev)
+        for _, role in ipairs(ns.EVENT_ROLES) do
+            local list = roster[role]
+            if #list > 0 then
+                local names = {}
+                for j, key in ipairs(list) do names[j] = ColoredName(key) end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(("%s (%d)"):format(ns.ROLE_NAMES[role], #list), C.gold[1], C.gold[2], C.gold[3])
+                GameTooltip:AddLine(table.concat(names, ", "), 1, 1, 1, true)
+            end
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Click: whisper the organizer", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+        return
+    elseif mode == "help" then
+        GameTooltip:SetText(e.help[1], C.gold[1], C.gold[2], C.gold[3])
+        GameTooltip:AddLine(e.help[2], 1, 1, 1, true)
+        if e.help[3] then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(e.help[3], 0.8, 0.8, 0.8, true)
+        end
+        if e.help[1]:sub(1, 1) == "/" then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Click: put it in the chat box", 0.6, 0.6, 0.6)
+        end
+        GameTooltip:Show()
+        return
+    elseif mode == "wishes" then
+        GameTooltip:SetText(e.wish.text, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Wished by", ns.OrderName(e.wish.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        if e.learned then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Known by:", C.gold[1], C.gold[2], C.gold[3])
+            for _, key in ipairs(e.learned) do GameTooltip:AddLine("  " .. ColoredName(key)) end
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Click: whisper " .. ns.OrderName(e.wish.from), 0.6, 0.6, 0.6)
         GameTooltip:Show()
         return
     end
     if mode == "recipes" then
-        local ok = e.id and pcall(GameTooltip.SetHyperlink, GameTooltip, "spell:" .. e.id)
-        if not ok then GameTooltip:SetText(e.name, 1, 1, 1) end
+        LinkTooltip(self, e.id and ("spell:" .. e.id), e.name, function(GameTooltip)
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine(InlineIcon(ProfIcon(e.prof)) .. " " .. e.prof .. " - can craft:", C.gold[1], C.gold[2], C.gold[3])
         local db = ns.DB()
         for _, key in ipairs(e.crafters) do
-            local p = db.chars[key] and db.chars[key].profs[e.prof]
-            GameTooltip:AddDoubleLine("  " .. ColoredName(key), p and ((p.skill or 0) .. "/" .. (p.max or 0)) or "", 1, 1, 1, 0.7, 0.7, 0.7)
+            local c = db.chars[key]
+            local p = c and c.profs[e.prof]
+            local right = p and ((p.skill or 0) .. "/" .. (p.max or 0)) or ""
+            local cd = c and c.cds and c.cds[e.id or e.name]
+            if cd then right = ns.CooldownText(cd) .. "   " .. right end
+            GameTooltip:AddDoubleLine("  " .. ColoredName(key), right, 1, 1, 1, 0.7, 0.7, 0.7)
         end
         local mats = e.id and ns.RecipeMaterials and ns.RecipeMaterials(e.id, 1)
         if mats and #mats > 0 then
@@ -561,6 +945,8 @@ local function RowOnEnter(self)
         GameTooltip:AddLine("Click: whisper an online crafter", 0.6, 0.6, 0.6)
         GameTooltip:AddLine("Right-click: order it", 0.6, 0.6, 0.6)
         GameTooltip:AddLine("Shift-click: link recipe in chat", 0.6, 0.6, 0.6)
+        end)
+        return
     else
         GameTooltip:SetText(ColoredName(e.key))
         for _, prof in ipairs(e.profs) do
@@ -571,6 +957,19 @@ local function RowOnEnter(self)
         if e.noData then
             GameTooltip:AddLine("Has The Soggy Anvil but hasn't shared recipes yet.", 1, 1, 1, true)
             GameTooltip:AddLine("They need to open their profession windows once.", 0.8, 0.8, 0.8, true)
+        end
+        local attuned = ns.AttunedNames and ns.AttunedNames(e.c) or {}
+        if #attuned > 0 then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Attuned: " .. table.concat(attuned, ", "), C.gold[1], C.gold[2], C.gold[3], true)
+        end
+        if e.c.cds and next(e.c.cds) then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Cooldowns:", C.gold[1], C.gold[2], C.gold[3])
+            for tok, at in pairs(e.c.cds) do
+                local name = type(tok) == "number" and (ns.SpellName(tok) or ("Recipe #" .. tok)) or tok
+                GameTooltip:AddDoubleLine("  " .. name, ns.CooldownText(at), 1, 1, 1, 0.8, 0.8, 0.8)
+            end
         end
         local peer = ns.PeerOf(e.key)
         if peer then
@@ -586,6 +985,7 @@ local function RowOnEnter(self)
 end
 
 local function RowOnLeave(self)
+    tipOwner, tipExtra = nil, nil
     self.hover:Hide()
     self.accent:Hide()
     GameTooltip:Hide()
@@ -593,7 +993,39 @@ end
 
 local function RowOnClick(self, button)
     local e = self.entry
+    if e and e.helpSection and self.entryMode == mode then
+        if (searchBox:GetText() or ""):match("%S") then return end -- while searching every section stays open
+        helpCollapsed[e.helpSection] = not helpCollapsed[e.helpSection] or nil
+        ns.RefreshUI()
+        return
+    end
     if not e or e.header or self.entryMode ~= mode then return end
+    if mode == "stock" then
+        if button == "RightButton" then ns.OpenStockRequest(e); return end
+        for _, h in ipairs(e.stock.holders) do
+            if not ns.IsMine(h.key) and ns.IsOnline(h.key) then
+                local link = ns.ItemLink and ns.ItemLink(e.stock.id) or e.stock.name
+                OpenWhisper(h.key, "Hi! Could you spare some " .. link .. "? ")
+                return
+            end
+        end
+        ns.Print("Nobody who has " .. e.stock.name .. " is online right now - Request it instead.")
+        return
+    elseif mode == "events" then
+        if not ns.SameChar(e.event.from, ns.MyKey()) then OpenWhisper(e.event.from, ("About %s: "):format(e.event.title)) end
+        return
+    elseif mode == "help" then
+        -- commands go into the chat box, up to the first <placeholder>, for the player to finish and send
+        local cmd = e.help[1]
+        if cmd:sub(1, 1) ~= "/" then return end
+        cmd = cmd:match("^([^<]*)")
+        local open = ChatFrame_OpenChat or (ChatFrameUtil and ChatFrameUtil.OpenChat)
+        if open then open(cmd) end
+        return
+    elseif mode == "wishes" then
+        if not ns.SameChar(e.wish.from, ns.MyKey()) then OpenWhisper(e.wish.from, ("About %s: "):format(e.wish.text)) end
+        return
+    end
     if mode == "orders" then
         local o = e.o
         local me = ns.MyKey()
@@ -606,7 +1038,8 @@ local function RowOnClick(self, button)
         local function whisper(link)
             OpenWhisper(other, ("About the order for %dx %s: "):format(o.qty or 1, link or ns.OrderItemName(o)))
         end
-        if id then ns.CraftLink(id, ns.OrderItemName(o), whisper) else whisper() end
+        if id and ns.IsMatsOrder(o) then whisper(ns.ItemLink and ns.ItemLink(id))
+        elseif id then ns.CraftLink(id, ns.OrderItemName(o), whisper) else whisper() end
         return
     end
     if mode == "recipes" and button == "RightButton" then
@@ -660,9 +1093,10 @@ end
 ---------------------------------------------------------------------------
 -- Sidebar
 ---------------------------------------------------------------------------
+local NAV_H = 24
 local function NavButton(parent, icon, label)
     local b = CreateFrame("Button", nil, parent)
-    b:SetSize(SIDEBAR_W - 16, 28)
+    b:SetSize(SIDEBAR_W - 16, NAV_H)
     b.sel = Tex(b, "BACKGROUND", C.selected); b.sel:SetAllPoints(); b.sel:Hide()
     b.hov = Tex(b, "BACKGROUND", C.hover, 1); b.hov:SetAllPoints(); b.hov:Hide()
     b.bar = Tex(b, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 1 })
@@ -707,14 +1141,16 @@ end
 
 local sidebar, profLabel
 local function UpdateSidebar()
-    navButtons.recipes:SetSelected(mode == "recipes")
-    navButtons.members:SetSelected(mode == "members")
-    navButtons.orders:SetSelected(mode == "orders")
+    for key, b in pairs(navButtons) do b:SetSelected(mode == key) end
     local waiting = ns.OrdersWaiting and ns.OrdersWaiting() or 0
     navButtons.orders.count:SetText(waiting > 0 and ("|cffff7f3f" .. waiting .. "|r") or "")
 
     local items
-    if mode == "orders" then
+    profLabel:Show()
+    if mode == "stock" or mode == "events" or mode == "wishes" or mode == "help" then
+        profLabel:Hide()
+        items = {}
+    elseif mode == "orders" then
         profLabel:SetText("ORDERS")
         local total = 0
         items = {}
@@ -743,7 +1179,7 @@ local function UpdateSidebar()
         if item and i <= maxButtons then
             if not b then
                 b = NavButton(sidebar, DEFAULT_ICON, "")
-                b:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", -2, -6 - (i - 1) * 28)
+                b:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", -2, -6 - (i - 1) * NAV_H)
                 b:SetScript("OnClick", function(self)
                     if mode == "orders" then orderFilter = self.section else profFilter = self.prof end
                     ResetScroll()
@@ -768,8 +1204,8 @@ local function UpdateSidebar()
         for _, p in pairs(v.c.profs) do recipes = recipes + #(p.recipes or {}) end
     end
     local peers = #ns.ActivePeers()
-    statsText:SetText(("|cffffc75c%d|r members sharing\n|cffffc75c%d|r recipes known\n|cffffc75c%d|r online with the addon"):format(members, recipes, peers))
-    subtitle:SetText((ns.guild and ("<" .. ns.guild .. ">") or "No guild") .. "   |c" .. MUTED_HEX .. "Mrglglgl! Guild crafting directory|r")
+    subtitle:SetText((ns.guild and ("<" .. ns.guild .. ">") or "No guild")
+        .. ("   |c%s%d members sharing  -  %d recipes  -  %d online with the addon|r"):format(MUTED_HEX, members, recipes, peers))
 end
 
 ---------------------------------------------------------------------------
@@ -864,18 +1300,24 @@ local function CreateUI()
     navButtons.members:SetPoint("TOPLEFT", navButtons.recipes, "BOTTOMLEFT", 0, 0)
     navButtons.members:SetScript("OnClick", function() mode = "members"; memberFilter = nil; ResetScroll(); ns.RefreshUI() end)
 
-    navButtons.orders = NavButton(sidebar, "Interface\\Icons\\INV_Letter_15", "Orders")
-    navButtons.orders:SetPoint("TOPLEFT", navButtons.members, "BOTTOMLEFT", 0, 0)
-    navButtons.orders:SetScript("OnClick", function() mode = "orders"; memberFilter = nil; ResetScroll(); ns.RefreshUI() end)
+    local last = navButtons.members
+    for _, v in ipairs({
+        { "orders", "Interface\\Icons\\INV_Letter_15", "Orders" },
+        { "stock", "Interface\\Icons\\INV_Misc_Bag_10", "Stock" },
+        { "events", "Interface\\Icons\\INV_Misc_Note_06", "Events" },
+        { "wishes", "Interface\\Icons\\INV_Misc_Book_11", "Wishlist" },
+        { "help", "Interface\\Icons\\INV_Misc_QuestionMark", "Help" },
+    }) do
+        local key = v[1]
+        local b = NavButton(sidebar, v[2], v[3])
+        b:SetPoint("TOPLEFT", last, "BOTTOMLEFT", 0, 0)
+        b:SetScript("OnClick", function() mode = key; memberFilter = nil; ResetScroll(); ns.RefreshUI() end)
+        navButtons[key] = b
+        last = b
+    end
 
     profLabel = SectionLabel(sidebar, "PROFESSIONS")
-    profLabel:SetPoint("TOPLEFT", navButtons.orders, "BOTTOMLEFT", 2, -14)
-
-    statsText = Text(sidebar, 11, C.muted)
-    statsText:SetWordWrap(true)
-    statsText:SetSpacing(3)
-    statsText:SetPoint("BOTTOMLEFT", 14, 14)
-    statsText:SetPoint("BOTTOMRIGHT", -12, 14)
+    profLabel:SetPoint("TOPLEFT", last, "BOTTOMLEFT", 2, -14)
 
     -- content: search + online toggle
     local contentLeft = SIDEBAR_W + 16
@@ -992,7 +1434,7 @@ local function CreateUI()
 
         row.name = Text(row, 13, C.text)
         row.name:SetPoint("LEFT", row.icon, "RIGHT", 10, 0)
-        row.name:SetWidth(230)
+        row.name:SetWidth(210)
 
         row.sub = Text(row, 10, C.muted)
         row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 0)
@@ -1012,15 +1454,14 @@ local function CreateUI()
             row.pips[k] = pip
         end
 
-        -- order buttons (Accept / Crafted / ...), only in the Orders view
-        for _, k in ipairs({ "act1", "act2" }) do
-            local b = FlatButton(row, 66, 20, "")
+        -- row buttons (Accept / Crafted / Tank / ...): each carries what it does in btn.run
+        row.acts = {}
+        for k = 1, 4 do
+            local b = FlatButton(row, 58, 20, "")
             b.label:SetFont(FONT, 11, "")
-            b:HookScript("OnClick", function(btn)
-                if btn.orderId and btn.newStatus then ns.SetOrderStatus(btn.orderId, btn.newStatus) end
-            end)
+            b:HookScript("OnClick", function(btn) if btn.run then btn.run() end end)
             b:Hide()
-            row[k] = b
+            row.acts[k] = b
         end
 
         row:SetScript("OnEnter", RowOnEnter)
@@ -1089,7 +1530,15 @@ function ns.UpdateStatus()
     elseif ns.LinkState() == "waiting" then
         statusText:SetText("Listening for guildmates with The Soggy Anvil...   Type /anvil status for details")
     elseif mode == "orders" then
-        statusText:SetText("Click an order to whisper about it   -   Crafted orders get mailed from the mailbox panel")
+        statusText:SetText("Click an order to whisper about it   -   /anvil need 20 <item> asks the guild for materials")
+    elseif mode == "stock" then
+        statusText:SetText("Click: whisper someone who has it   -   Right-click: request it   -   /anvil stock on: share yours")
+    elseif mode == "events" then
+        statusText:SetText("Click a role to sign up   -   New event: /anvil event fri 20:00 Molten Core")
+    elseif mode == "help" then
+        statusText:SetText("Click a section title to fold it   -   Hover for details   -   Click a command to put it in chat")
+    elseif mode == "wishes" then
+        statusText:SetText("Wish for a recipe nobody knows: /anvil wish <recipe name>")
     elseif mode == "recipes" and memberFilter then
         statusText:SetText("Showing " .. ShortName(memberFilter) .. "'s recipes   -   Click the name tag (or Backspace) to see everyone")
     elseif mode == "recipes" then
@@ -1124,7 +1573,19 @@ function ns.RefreshUI()
         placeholder:SetText("Search recipes, members, professions...")
         placeholder:SetPoint("LEFT", 28, 0)
     end
-    if mode == "orders" then
+    if mode == "stock" then
+        BuildStockEntries(q)
+        countText:SetText(("%d items"):format(#entries))
+    elseif mode == "events" then
+        BuildEventEntries(q)
+        countText:SetText(("%d events"):format(#entries))
+    elseif mode == "wishes" then
+        BuildWishEntries(q)
+        countText:SetText(("%d wishes"):format(#entries))
+    elseif mode == "help" then
+        BuildHelpEntries(q)
+        countText:SetText("")
+    elseif mode == "orders" then
         BuildOrderEntries(q)
         local n = 0
         for _, e in ipairs(entries) do if e.o then n = n + 1 end end
@@ -1158,6 +1619,17 @@ function ns.ShowOrders(section)
     ns.RefreshUI()
 end
 
+-- Open the window on a view: "stock", "events", "wishes", ...
+function ns.ShowView(view)
+    if not frame then CreateUI() end
+    frame:Show()
+    mode = view
+    memberFilter = nil
+    searchBox:SetText("")
+    ResetScroll()
+    ns.RefreshUI()
+end
+
 function ns.ShowUI(search)
     if not frame then CreateUI() end
     frame:Show()
@@ -1183,7 +1655,7 @@ end
 ---------------------------------------------------------------------------
 local function BuildOrderDialog()
     local d = CreateFrame("Frame", "SoggyAnvilOrderDialog", frame)
-    d:SetSize(340, 236)
+    d:SetSize(340, 268)
     d:SetPoint("CENTER", frame, "CENTER", 60, 20)
     d:SetFrameStrata("DIALOG")
     d:EnableMouse(true)
@@ -1191,9 +1663,8 @@ local function BuildOrderDialog()
     Border(d, C.gold)
     local head = Tex(d, "ARTWORK", C.header)
     head:SetPoint("TOPLEFT", 1, -1); head:SetPoint("TOPRIGHT", -1, -1); head:SetHeight(26)
-    local title = Text(d, 13, C.gold)
-    title:SetPoint("TOPLEFT", 12, -8)
-    title:SetText("Order a craft")
+    d.title = Text(d, 13, C.gold)
+    d.title:SetPoint("TOPLEFT", 12, -8)
     tinsert(UISpecialFrames, "SoggyAnvilOrderDialog")
 
     d.icon = IconBox(d, 32)
@@ -1232,7 +1703,7 @@ local function BuildOrderDialog()
     hint:SetText("Shift: 5 at a time")
 
     -- from whom
-    Label("Crafter", -120)
+    d.whoLabel = Label("Crafter", -120)
     d.who = FlatButton(d, 200, 22, "")
     d.who:SetPoint("TOPLEFT", 110, -116)
     d.who.label:SetFont(FONT, 11, "")
@@ -1246,7 +1717,7 @@ local function BuildOrderDialog()
     function d.UpdateWho()
         local key = d.choices[d.choice]
         if key == "" then
-            d.who.label:SetText("Anyone who can craft it  |cff998a75(click to pick)|r")
+            d.who.label:SetText((d.mats and "Anyone in the guild" or "Anyone who can craft it") .. "  |cff998a75(click to pick)|r")
         else
             local online = ns.IsOnline(key) and "|cff5fd35fonline|r" or "|cff998a75offline|r"
             d.who.label:SetText(ShortName(key) .. "  " .. online)
@@ -1268,6 +1739,24 @@ local function BuildOrderDialog()
     d.note:SetScript("OnEscapePressed", d.note.ClearFocus)
     d.note:SetScript("OnEnterPressed", d.note.ClearFocus)
 
+    -- price / tip (optional): the buyer can pay it from the mailbox panel
+    Label("Price", -184)
+    d.price = CreateFrame("EditBox", nil, d)
+    d.price:SetSize(80, 22)
+    d.price:SetPoint("TOPLEFT", 110, -180)
+    d.price:SetAutoFocus(false)
+    d.price:SetFont(FONT, 11, "")
+    d.price:SetTextColor(C.text[1], C.text[2], C.text[3])
+    d.price:SetTextInsets(6, 6, 0, 0)
+    d.price:SetMaxLetters(14)
+    Tex(d.price, "BACKGROUND", C.input):SetAllPoints()
+    Border(d.price, C.border)
+    d.price:SetScript("OnEscapePressed", d.price.ClearFocus)
+    d.price:SetScript("OnEnterPressed", d.price.ClearFocus)
+    local priceHint = Text(d, 10, C.muted)
+    priceHint:SetPoint("LEFT", d.price, "RIGHT", 8, 0)
+    priceHint:SetText("optional - 5g, 2g50s, 75s")
+
     -- buttons
     d.place = FlatButton(d, 140, 26, "Place order")
     d.place:SetPoint("BOTTOMRIGHT", -14, 14)
@@ -1278,7 +1767,7 @@ local function BuildOrderDialog()
         local e = d.entry
         if not e then return end
         local note = d.note:GetText() or ""
-        ns.PlaceOrder(e.id or e.name, e.prof, d.qty, d.choices[d.choice], note)
+        ns.PlaceOrder(e.id or e.name, e.prof, d.qty, d.choices[d.choice], note, ns.ParseMoney(d.price:GetText()))
         d:Hide()
         ns.ShowOrders()
     end)
@@ -1291,11 +1780,16 @@ function ns.OpenOrderDialog(e)
     orderDialog = orderDialog or BuildOrderDialog()
     local d = orderDialog
     d.entry = e
-    d.icon.icon:SetTexture((e.id and ns.RecipeIcon(e.id)) or ProfIcon(e.prof))
+    d.mats = e.prof == ns.MATS
+    d.title:SetText(d.mats and "Request materials" or "Order a craft")
+    d.whoLabel:SetText(d.mats and "From" or "Crafter")
+    local icon = e.id and (d.mats and ns.ItemIcon(e.id) or ns.RecipeIcon(e.id))
+    d.icon.icon:SetTexture(icon or ProfIcon(e.prof))
     d.item:SetText(e.name)
-    d.prof:SetText(InlineIcon(ProfIcon(e.prof), 11) .. " " .. e.prof)
+    d.prof:SetText(d.mats and "Materials from a guildmate" or (InlineIcon(ProfIcon(e.prof), 11) .. " " .. e.prof))
     d.SetQty(1)
     d.note:SetText("")
+    d.price:SetText("")
     -- who can craft it: anyone (default), then each crafter, online ones first; never yourself
     d.choices = { "" }
     local me = ns.MyKey()
@@ -1307,12 +1801,21 @@ function ns.OpenOrderDialog(e)
     if memberFilter then
         for i, key in ipairs(d.choices) do if key == memberFilter then d.choice = i end end
     end
-    if #d.choices == 1 and ns.MyCrafterFor and ns.MyCrafterFor(e.id or e.name, e.prof) then
+    if not d.mats and #d.choices == 1 and ns.MyCrafterFor and ns.MyCrafterFor(e.id or e.name, e.prof) then
         ns.Print("Only you know this recipe so far - the order goes to anyone who learns it.")
     end
     d.UpdateWho()
     d:Show()
     d:Raise()
+end
+
+-- Stock view: ask for an item. The dialog's "from" list is whoever holds it.
+function ns.OpenStockRequest(e)
+    local s = e and e.stock
+    if not s then return end
+    local holders = {}
+    for _, h in ipairs(s.holders) do holders[#holders + 1] = h.key end
+    ns.OpenOrderDialog({ id = s.id, name = s.name, prof = ns.MATS, crafters = holders })
 end
 
 ---------------------------------------------------------------------------
@@ -1329,8 +1832,7 @@ local function ShowNextToast()
     local my = toastToken
     toast.title:SetText(t.title)
     toast.text:SetText(t.text)
-    local id = t.o and type(t.o.recipe) == "number" and t.o.recipe or nil
-    toast.icon.icon:SetTexture((id and ns.RecipeIcon(id)) or ProfIcon(t.o and t.o.prof))
+    toast.icon.icon:SetTexture((t.o and ns.OrderIcon(t.o)) or ProfIcon(t.o and t.o.prof))
     toast:Show()
     C_Timer.After(12, function() if toastToken == my and toast:IsShown() then toast:Hide() end end)
 end
@@ -1376,3 +1878,10 @@ function ns.Toast(title, text, o)
     toastQueue[#toastQueue + 1] = { title = title, text = text, o = o }
     if not toast:IsShown() then ShowNextToast() end
 end
+
+-- Item names and rarity colors arrive from the server a moment after we first ask: redraw the list then.
+local itemEvents = CreateFrame("Frame")
+pcall(itemEvents.RegisterEvent, itemEvents, "GET_ITEM_INFO_RECEIVED")
+itemEvents:SetScript("OnEvent", function()
+    if frame and frame:IsShown() then ns.Debounce("ui-items", 0.5, ns.RefreshUI) end
+end)
