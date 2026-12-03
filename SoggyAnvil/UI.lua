@@ -1,0 +1,799 @@
+local ADDON, ns = ...
+
+-- The Soggy Anvil window: dark, warm, gold accents. Built only from flat colors and the
+-- game's own icons, so it needs no art files.
+
+---------------------------------------------------------------------------
+-- Look & layout
+---------------------------------------------------------------------------
+local W, H = 800, 530
+local HEADER_H, SIDEBAR_W = 52, 186
+local ROW_H, ROWS = 28, 14
+local LIST_TOP = HEADER_H + 54
+local FONT = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+
+local C = {
+    bg       = { 0.050, 0.041, 0.033, 0.97 },
+    header   = { 0.085, 0.066, 0.047, 1 },
+    sidebar  = { 0.066, 0.053, 0.040, 1 },
+    border   = { 0.42, 0.32, 0.17, 1 },
+    gold     = { 1.00, 0.78, 0.36 },
+    goldDim  = { 0.78, 0.62, 0.34 },
+    text     = { 0.93, 0.90, 0.84 },
+    muted    = { 0.60, 0.54, 0.46 },
+    input    = { 0.025, 0.020, 0.016, 1 },
+    rowAlt   = { 1, 1, 1, 0.025 },
+    hover    = { 1, 0.72, 0.30, 0.10 },
+    selected = { 1, 0.72, 0.30, 0.14 },
+}
+local MUTED_HEX = "ff998a75"
+
+local PROF_ICONS = {
+    Alchemy = "Interface\\Icons\\Trade_Alchemy",
+    Blacksmithing = "Interface\\Icons\\Trade_BlackSmithing",
+    Enchanting = "Interface\\Icons\\Trade_Engraving",
+    Engineering = "Interface\\Icons\\Trade_Engineering",
+    Leatherworking = "Interface\\Icons\\INV_Misc_ArmorKit_17",
+    Tailoring = "Interface\\Icons\\Trade_Tailoring",
+    Cooking = "Interface\\Icons\\INV_Misc_Food_15",
+    ["First Aid"] = "Interface\\Icons\\Spell_Holy_SealOfSacrifice",
+    Mining = "Interface\\Icons\\Trade_Mining",
+    Smelting = "Interface\\Icons\\Spell_Fire_FlameBlades",
+    Jewelcrafting = "Interface\\Icons\\INV_Misc_Gem_01",
+    Inscription = "Interface\\Icons\\INV_Inscription_Tradeskill01",
+    Fishing = "Interface\\Icons\\Trade_Fishing",
+    Herbalism = "Interface\\Icons\\Trade_Herbalism",
+    Skinning = "Interface\\Icons\\INV_Misc_Pelt_Wolf_01",
+    Poisons = "Interface\\Icons\\Trade_BrewPoison",
+}
+local DEFAULT_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
+local function ProfIcon(prof) return PROF_ICONS[prof] or DEFAULT_ICON end
+local function InlineIcon(path, size)
+    size = size or 14
+    return ("|T%s:%d:%d:0:0:64:64:5:59:5:59|t"):format(path, size, size)
+end
+
+---------------------------------------------------------------------------
+-- Small building blocks
+---------------------------------------------------------------------------
+local function Tex(parent, layer, color, sub)
+    local t = parent:CreateTexture(nil, layer or "BACKGROUND", nil, sub)
+    t:SetColorTexture(color[1], color[2], color[3], color[4] or 1)
+    return t
+end
+
+local function Border(f, color, inset)
+    inset = inset or 0
+    local parts = {}
+    local function line()
+        local t = Tex(f, "BORDER", color)
+        parts[#parts + 1] = t
+        return t
+    end
+    local top, bot, left, right = line(), line(), line(), line()
+    top:SetPoint("TOPLEFT", inset, -inset); top:SetPoint("TOPRIGHT", -inset, -inset); top:SetHeight(1)
+    bot:SetPoint("BOTTOMLEFT", inset, inset); bot:SetPoint("BOTTOMRIGHT", -inset, inset); bot:SetHeight(1)
+    left:SetPoint("TOPLEFT", inset, -inset); left:SetPoint("BOTTOMLEFT", inset, inset); left:SetWidth(1)
+    right:SetPoint("TOPRIGHT", -inset, -inset); right:SetPoint("BOTTOMRIGHT", -inset, inset); right:SetWidth(1)
+    function f:SetBorderColor(r, g, b, a)
+        for _, t in ipairs(parts) do t:SetColorTexture(r, g, b, a or 1) end
+    end
+end
+
+local function Text(parent, size, color, justify)
+    local fs = parent:CreateFontString(nil, "OVERLAY")
+    fs:SetFont(FONT, size or 12, "")
+    fs:SetShadowOffset(1, -1)
+    fs:SetShadowColor(0, 0, 0, 0.8)
+    if color then fs:SetTextColor(color[1], color[2], color[3]) end
+    fs:SetJustifyH(justify or "LEFT")
+    fs:SetWordWrap(false)
+    return fs
+end
+
+local function IconBox(parent, size)
+    local holder = CreateFrame("Frame", nil, parent)
+    holder:SetSize(size, size)
+    Tex(holder, "BACKGROUND", { 0, 0, 0, 1 }):SetAllPoints()
+    local icon = holder:CreateTexture(nil, "ARTWORK")
+    icon:SetPoint("TOPLEFT", 1, -1)
+    icon:SetPoint("BOTTOMRIGHT", -1, 1)
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    holder.icon = icon
+    Border(holder, { 0.30, 0.24, 0.14, 1 })
+    return holder
+end
+
+local function FlatButton(parent, w, h, label)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetSize(w, h)
+    b.bg = Tex(b, "BACKGROUND", { 0.13, 0.10, 0.07, 1 })
+    b.bg:SetAllPoints()
+    Border(b, C.border)
+    b.label = Text(b, 12, C.gold, "CENTER")
+    b.label:SetPoint("CENTER", 0, 0)
+    b.label:SetText(label)
+    b:SetScript("OnEnter", function(self) self.bg:SetColorTexture(0.20, 0.15, 0.09, 1); self:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
+    b:SetScript("OnLeave", function(self) self.bg:SetColorTexture(0.13, 0.10, 0.07, 1); self:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
+    b:SetScript("OnMouseDown", function(self) self.label:SetPoint("CENTER", 1, -1) end)
+    b:SetScript("OnMouseUp", function(self) self.label:SetPoint("CENTER", 0, 0) end)
+    return b
+end
+
+---------------------------------------------------------------------------
+-- State
+---------------------------------------------------------------------------
+local frame, searchBox, placeholder, onlineToggle, countText, emptyText, subtitle, statsText, statusText, slider
+local navButtons, profButtons, rows = {}, {}, {}
+local entries = {}
+local profFilter          -- nil = all professions
+local mode = "recipes"    -- or "members"
+local onlineOnly = false
+local offset = 0
+local updatingSlider = false
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+local function ShortName(key)
+    if Ambiguate then return Ambiguate(key, "guild") end
+    return key:match("^[^-]+") or key
+end
+
+local function ClassOf(key)
+    local r = ns.roster[key]
+    if r and r.class then return r.class end
+    if key == ns.MyKey() then return select(2, UnitClass("player")) end
+    local c = ns.DB().chars[key]
+    return c and c.class
+end
+
+local function ColoredName(key)
+    local short = ShortName(key)
+    if not ns.IsOnline(key) then return "|cff6e665c" .. short .. "|r" end
+    local class = ClassOf(key)
+    local cc = class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[class]
+    if cc and cc.colorStr then return "|c" .. cc.colorStr .. short .. "|r" end
+    return "|cff40ff40" .. short .. "|r"
+end
+
+local function SortCrafters(a, b)
+    local oa, ob = ns.IsOnline(a) and 1 or 0, ns.IsOnline(b) and 1 or 0
+    if oa ~= ob then return oa > ob end
+    return a < b
+end
+
+local function Matches(q, ...)
+    if q == "" then return true end
+    for i = 1, select("#", ...) do
+        local s = select(i, ...)
+        if s and s:lower():find(q, 1, true) then return true end
+    end
+    return false
+end
+
+local function InsertLink(text)
+    local fn = ChatEdit_InsertLink or (ChatFrameUtil and ChatFrameUtil.InsertLink)
+    if fn then return fn(text) end
+end
+
+local function OpenWhisper(key, text)
+    local fn = ChatFrame_OpenChat or (ChatFrameUtil and ChatFrameUtil.OpenChat)
+    if fn then fn("/w " .. ShortName(key) .. " " .. (text or "")) end
+end
+
+---------------------------------------------------------------------------
+-- Building the list
+---------------------------------------------------------------------------
+local function BuildRecipeEntries(q)
+    local agg, list = {}, {}
+    for _, v in ipairs(ns.VisibleChars()) do
+        if not onlineOnly or ns.IsOnline(v.key) then
+            for prof, p in pairs(v.c.profs) do
+                if not profFilter or profFilter == prof then
+                    for _, tok in ipairs(p.recipes or {}) do
+                        local k = prof .. "\1" .. ns.TokenKey(tok)
+                        local e = agg[k]
+                        if not e then
+                            local id = type(tok) == "number" and tok or nil
+                            e = {
+                                prof = prof,
+                                id = id,
+                                name = id and (ns.SpellName(id) or ("Recipe #" .. id)) or tok,
+                                crafters = {},
+                            }
+                            agg[k] = e
+                            list[#list + 1] = e
+                        end
+                        e.crafters[#e.crafters + 1] = v.key
+                    end
+                end
+            end
+        end
+    end
+
+    for _, e in ipairs(list) do
+        local ok = Matches(q, e.name, e.prof)
+        if not ok then
+            for _, key in ipairs(e.crafters) do
+                if ShortName(key):lower():find(q, 1, true) then ok = true; break end
+            end
+        end
+        if ok then
+            table.sort(e.crafters, SortCrafters)
+            entries[#entries + 1] = e
+        end
+    end
+    table.sort(entries, function(a, b)
+        if a.name ~= b.name then return a.name < b.name end
+        return a.prof < b.prof
+    end)
+end
+
+local function BuildMemberEntries(q)
+    for _, v in ipairs(ns.VisibleChars()) do
+        if not onlineOnly or ns.IsOnline(v.key) then
+            local profs = {}
+            for prof in pairs(v.c.profs) do
+                if not profFilter or profFilter == prof then profs[#profs + 1] = prof end
+            end
+            table.sort(profs)
+            if #profs > 0 then
+                local ok = Matches(q, ShortName(v.key))
+                if not ok then
+                    for _, prof in ipairs(profs) do
+                        if prof:lower():find(q, 1, true) then ok = true; break end
+                    end
+                end
+                if ok then entries[#entries + 1] = { key = v.key, c = v.c, profs = profs } end
+            end
+        end
+    end
+    table.sort(entries, function(a, b)
+        local oa, ob = ns.IsOnline(a.key) and 1 or 0, ns.IsOnline(b.key) and 1 or 0
+        if oa ~= ob then return oa > ob end
+        return a.key < b.key
+    end)
+end
+
+-- Professions in the guild, with how many members have each.
+local function ProfessionCounts()
+    local counts, list = {}, {}
+    for _, v in ipairs(ns.VisibleChars()) do
+        for prof in pairs(v.c.profs) do
+            if not counts[prof] then counts[prof] = 0; list[#list + 1] = prof end
+            counts[prof] = counts[prof] + 1
+        end
+    end
+    table.sort(list)
+    return list, counts
+end
+
+---------------------------------------------------------------------------
+-- Rows
+---------------------------------------------------------------------------
+local function MaxOffset() return math.max(0, #entries - ROWS) end
+
+local function UpdateRows()
+    if not frame then return end
+    offset = math.max(0, math.min(offset, MaxOffset()))
+
+    for i = 1, ROWS do
+        local row = rows[i]
+        local e = entries[i + offset]
+        row.entry = e
+        if not e then
+            row:Hide()
+        else
+            row.stripe:SetShown((i + offset) % 2 == 0)
+            if mode == "recipes" then
+                row.icon.icon:SetTexture((e.id and ns.RecipeIcon(e.id)) or ProfIcon(e.prof))
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText(e.name)
+                row.sub:SetText(InlineIcon(ProfIcon(e.prof), 11) .. " " .. e.prof)
+                local names = {}
+                for j = 1, math.min(3, #e.crafters) do names[j] = ColoredName(e.crafters[j]) end
+                local s = table.concat(names, "|c" .. MUTED_HEX .. ",|r ")
+                if #e.crafters > 3 then s = s .. "  |c" .. MUTED_HEX .. "+" .. (#e.crafters - 3) .. "|r" end
+                row.right:SetText(s)
+            else
+                local class = ClassOf(e.key)
+                local coords = class and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[class]
+                if coords then
+                    row.icon.icon:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
+                    row.icon.icon:SetTexCoord(coords[1] + 0.02, coords[2] - 0.02, coords[3] + 0.02, coords[4] - 0.02)
+                else
+                    row.icon.icon:SetTexture(DEFAULT_ICON)
+                    row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                end
+                row.name:SetText(ColoredName(e.key))
+                row.sub:SetText(ns.IsOnline(e.key) and "|cff5fd35fOnline|r" or "Offline")
+                local parts = {}
+                for _, prof in ipairs(e.profs) do
+                    local p = e.c.profs[prof]
+                    parts[#parts + 1] = ("%s %s |c%s%d/%d|r"):format(InlineIcon(ProfIcon(prof), 14), prof, MUTED_HEX, p.skill or 0, p.max or 0)
+                end
+                row.right:SetText(table.concat(parts, "    "))
+            end
+            row:Show()
+        end
+    end
+
+    -- scrollbar
+    local maxOff = MaxOffset()
+    updatingSlider = true
+    slider:SetMinMaxValues(0, maxOff)
+    slider:SetValue(offset)
+    updatingSlider = false
+    slider:SetShown(maxOff > 0)
+
+    -- empty state
+    if #entries == 0 then
+        local anyData = #ns.VisibleChars() > 0
+        if not IsInGuild() then
+            emptyText:SetText("You're not in a guild yet.\n\nJoin one to share recipes with guildmates.")
+        elseif not anyData then
+            emptyText:SetText("No recipes shared yet.\n\nOpen your profession window to share yours.\nGuildmates with The Soggy Anvil will show up here automatically.")
+        else
+            emptyText:SetText("Nothing matches your search.")
+        end
+        emptyText:Show()
+    else
+        emptyText:Hide()
+    end
+end
+
+local function RowOnEnter(self)
+    self.hover:Show()
+    self.accent:Show()
+    local e = self.entry
+    if not e then return end
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    if mode == "recipes" then
+        local ok = e.id and pcall(GameTooltip.SetHyperlink, GameTooltip, "spell:" .. e.id)
+        if not ok then GameTooltip:SetText(e.name, 1, 1, 1) end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(InlineIcon(ProfIcon(e.prof)) .. " " .. e.prof .. " - can craft:", C.gold[1], C.gold[2], C.gold[3])
+        local db = ns.DB()
+        for _, key in ipairs(e.crafters) do
+            local p = db.chars[key] and db.chars[key].profs[e.prof]
+            GameTooltip:AddDoubleLine("  " .. ColoredName(key), p and ((p.skill or 0) .. "/" .. (p.max or 0)) or "", 1, 1, 1, 0.7, 0.7, 0.7)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Click: whisper an online crafter", 0.6, 0.6, 0.6)
+        GameTooltip:AddLine("Shift-click: link recipe in chat", 0.6, 0.6, 0.6)
+    else
+        GameTooltip:SetText(ColoredName(e.key))
+        for _, prof in ipairs(e.profs) do
+            local p = e.c.profs[prof]
+            GameTooltip:AddDoubleLine(InlineIcon(ProfIcon(prof)) .. " " .. prof,
+                ("%d/%d  -  %d recipes"):format(p.skill or 0, p.max or 0, #(p.recipes or {})), 1, 1, 1, 0.7, 0.7, 0.7)
+        end
+        if e.c.updated then
+            GameTooltip:AddLine("Last received " .. date("%Y-%m-%d %H:%M", e.c.updated), 0.6, 0.6, 0.6)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Click: show this member's recipes", 0.6, 0.6, 0.6)
+    end
+    GameTooltip:Show()
+end
+
+local function RowOnLeave(self)
+    self.hover:Hide()
+    self.accent:Hide()
+    GameTooltip:Hide()
+end
+
+local function RowOnClick(self)
+    local e = self.entry
+    if not e then return end
+    if mode == "recipes" then
+        if IsShiftKeyDown() then
+            InsertLink((e.id and ns.SpellLink(e.id)) or e.name)
+            return
+        end
+        for _, key in ipairs(e.crafters) do
+            if key ~= ns.MyKey() and ns.IsOnline(key) then
+                OpenWhisper(key, "Hi! Could you craft " .. e.name .. " for me? ")
+                return
+            end
+        end
+        ns.Print("Nobody who knows " .. e.name .. " is online right now.")
+    else
+        mode = "recipes"
+        offset = 0
+        searchBox:SetText(ShortName(e.key))
+        ns.RefreshUI()
+    end
+end
+
+---------------------------------------------------------------------------
+-- Sidebar
+---------------------------------------------------------------------------
+local function NavButton(parent, icon, label)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetSize(SIDEBAR_W - 16, 28)
+    b.sel = Tex(b, "BACKGROUND", C.selected); b.sel:SetAllPoints(); b.sel:Hide()
+    b.hov = Tex(b, "BACKGROUND", C.hover, 1); b.hov:SetAllPoints(); b.hov:Hide()
+    b.bar = Tex(b, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 1 })
+    b.bar:SetPoint("TOPLEFT"); b.bar:SetPoint("BOTTOMLEFT"); b.bar:SetWidth(2); b.bar:Hide()
+    b.icon = b:CreateTexture(nil, "ARTWORK")
+    b.icon:SetSize(18, 18)
+    b.icon:SetPoint("LEFT", 10, 0)
+    b.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    b.icon:SetTexture(icon)
+    b.label = Text(b, 12, C.text)
+    b.label:SetPoint("LEFT", b.icon, "RIGHT", 8, 0)
+    b.label:SetPoint("RIGHT", -30, 0)
+    b.label:SetText(label)
+    b.count = Text(b, 10, C.muted, "RIGHT")
+    b.count:SetPoint("RIGHT", -8, 0)
+    b:SetScript("OnEnter", function(self) self.hov:Show() end)
+    b:SetScript("OnLeave", function(self) self.hov:Hide() end)
+    function b:SetSelected(on)
+        self.sel:SetShown(on)
+        self.bar:SetShown(on)
+        if on then
+            self.label:SetTextColor(C.gold[1], C.gold[2], C.gold[3])
+            self.icon:SetDesaturated(false)
+            self.icon:SetAlpha(1)
+        else
+            self.label:SetTextColor(C.text[1], C.text[2], C.text[3])
+            self.icon:SetAlpha(0.85)
+        end
+    end
+    return b
+end
+
+local function SectionLabel(parent, text)
+    local fs = Text(parent, 10, C.goldDim)
+    fs:SetText(text)
+    local line = Tex(parent, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.5 })
+    line:SetHeight(1)
+    line:SetPoint("LEFT", fs, "RIGHT", 6, 0)
+    line:SetPoint("RIGHT", parent, "RIGHT", -10, 0)
+    return fs
+end
+
+local sidebar, profLabel
+local function UpdateSidebar()
+    navButtons.recipes:SetSelected(mode == "recipes")
+    navButtons.members:SetSelected(mode == "members")
+
+    local list, counts = ProfessionCounts()
+    if profFilter and not counts[profFilter] then profFilter = nil end
+
+    local items = { { prof = nil, label = "All professions", icon = "Interface\\Icons\\INV_Misc_Note_01" } }
+    for _, prof in ipairs(list) do
+        items[#items + 1] = { prof = prof, label = prof, icon = ProfIcon(prof), count = counts[prof] }
+    end
+
+    local maxButtons = 10
+    for i = 1, math.max(#items, #profButtons) do
+        local item = items[i]
+        local b = profButtons[i]
+        if item and i <= maxButtons then
+            if not b then
+                b = NavButton(sidebar, DEFAULT_ICON, "")
+                b:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", -2, -6 - (i - 1) * 28)
+                b:SetScript("OnClick", function(self)
+                    profFilter = self.prof
+                    offset = 0
+                    ns.RefreshUI()
+                end)
+                profButtons[i] = b
+            end
+            b.prof = item.prof
+            b.icon:SetTexture(item.icon)
+            b.label:SetText(item.label)
+            b.count:SetText(item.count and tostring(item.count) or "")
+            b:SetSelected(profFilter == item.prof)
+            b:Show()
+        elseif b then
+            b:Hide()
+        end
+    end
+
+    local members = #ns.VisibleChars()
+    local recipes = 0
+    for _, v in ipairs(ns.VisibleChars()) do
+        for _, p in pairs(v.c.profs) do recipes = recipes + #(p.recipes or {}) end
+    end
+    statsText:SetText(("|cffffc75c%d|r members sharing\n|cffffc75c%d|r recipes known"):format(members, recipes))
+    subtitle:SetText((ns.guild and ("<" .. ns.guild .. ">") or "No guild") .. "   |c" .. MUTED_HEX .. "Mrglglgl! Guild crafting directory|r")
+end
+
+---------------------------------------------------------------------------
+-- Frame
+---------------------------------------------------------------------------
+local function CreateUI()
+    frame = CreateFrame("Frame", "SoggyAnvilFrame", UIParent)
+    frame:SetSize(W, H)
+    frame:SetPoint("CENTER")
+    frame:SetFrameStrata("HIGH")
+    frame:SetToplevel(true)
+    frame:SetMovable(true)
+    frame:EnableMouse(true)
+    frame:SetClampedToScreen(true)
+    frame:Hide()
+    tinsert(UISpecialFrames, "SoggyAnvilFrame")
+
+    -- soft shadow + body
+    local shadow = Tex(frame, "BACKGROUND", { 0, 0, 0, 0.45 }, -8)
+    shadow:SetPoint("TOPLEFT", -6, 6)
+    shadow:SetPoint("BOTTOMRIGHT", 6, -6)
+    Tex(frame, "BACKGROUND", C.bg, -7):SetAllPoints()
+    Border(frame, C.border)
+
+    -- header
+    local header = CreateFrame("Frame", nil, frame)
+    header:SetPoint("TOPLEFT", 1, -1)
+    header:SetPoint("TOPRIGHT", -1, -1)
+    header:SetHeight(HEADER_H)
+    header:EnableMouse(true)
+    header:RegisterForDrag("LeftButton")
+    header:SetScript("OnDragStart", function() frame:StartMoving() end)
+    header:SetScript("OnDragStop", function() frame:StopMovingOrSizing() end)
+    Tex(header, "BACKGROUND", C.header):SetAllPoints()
+    local glow = Tex(header, "BORDER", { C.gold[1], C.gold[2], C.gold[3], 0.06 })
+    glow:SetPoint("TOPLEFT"); glow:SetPoint("TOPRIGHT"); glow:SetHeight(HEADER_H / 2)
+    local line = Tex(header, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.55 })
+    line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+
+    local logo = IconBox(header, 34)
+    logo:SetPoint("LEFT", 12, 0)
+    logo.icon:SetTexture("Interface\\Icons\\Trade_BlackSmithing")
+    logo:SetBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.8)
+
+    local title = Text(header, 18, C.gold)
+    title:SetPoint("TOPLEFT", logo, "TOPRIGHT", 10, -1)
+    title:SetText("The Soggy Anvil")
+
+    subtitle = Text(header, 11, C.muted)
+    subtitle:SetPoint("BOTTOMLEFT", logo, "BOTTOMRIGHT", 10, 1)
+
+    local close = CreateFrame("Button", nil, header)
+    close:SetSize(26, 26)
+    close:SetPoint("RIGHT", -12, 0)
+    close.bg = Tex(close, "BACKGROUND", { 0, 0, 0, 0 }); close.bg:SetAllPoints()
+    close.x = Text(close, 16, C.muted, "CENTER"); close.x:SetPoint("CENTER", 1, 0); close.x:SetText("X")
+    close:SetScript("OnEnter", function(self) self.bg:SetColorTexture(0.6, 0.12, 0.08, 0.6); self.x:SetTextColor(1, 1, 1) end)
+    close:SetScript("OnLeave", function(self) self.bg:SetColorTexture(0, 0, 0, 0); self.x:SetTextColor(C.muted[1], C.muted[2], C.muted[3]) end)
+    close:SetScript("OnClick", function() frame:Hide() end)
+
+    local sync = FlatButton(header, 84, 26, "Sync")
+    sync:SetPoint("RIGHT", close, "LEFT", -10, 0)
+    sync:SetScript("OnClick", function()
+        ns.Sync()
+        ns.Print("Asking guild for updates...")
+    end)
+    sync:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:SetText("Sync with guild")
+        GameTooltip:AddLine("Asks online guildmates for their latest recipes.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    sync:HookScript("OnLeave", GameTooltip_Hide)
+
+    -- sidebar
+    sidebar = CreateFrame("Frame", nil, frame)
+    sidebar:SetPoint("TOPLEFT", 1, -(HEADER_H + 1))
+    sidebar:SetPoint("BOTTOMLEFT", 1, 1)
+    sidebar:SetWidth(SIDEBAR_W)
+    Tex(sidebar, "BACKGROUND", C.sidebar):SetAllPoints()
+    local sep = Tex(sidebar, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.6 })
+    sep:SetPoint("TOPRIGHT"); sep:SetPoint("BOTTOMRIGHT"); sep:SetWidth(1)
+
+    local viewLabel = SectionLabel(sidebar, "VIEW")
+    viewLabel:SetPoint("TOPLEFT", 12, -14)
+
+    navButtons.recipes = NavButton(sidebar, "Interface\\Icons\\INV_Misc_Book_09", "Recipes")
+    navButtons.recipes:SetPoint("TOPLEFT", viewLabel, "BOTTOMLEFT", -2, -6)
+    navButtons.recipes:SetScript("OnClick", function() mode = "recipes"; offset = 0; ns.RefreshUI() end)
+
+    navButtons.members = NavButton(sidebar, "Interface\\Icons\\INV_Misc_Head_Human_01", "Members")
+    navButtons.members:SetPoint("TOPLEFT", navButtons.recipes, "BOTTOMLEFT", 0, 0)
+    navButtons.members:SetScript("OnClick", function() mode = "members"; offset = 0; ns.RefreshUI() end)
+
+    profLabel = SectionLabel(sidebar, "PROFESSIONS")
+    profLabel:SetPoint("TOPLEFT", navButtons.members, "BOTTOMLEFT", 2, -14)
+
+    statsText = Text(sidebar, 11, C.muted)
+    statsText:SetWordWrap(true)
+    statsText:SetSpacing(3)
+    statsText:SetPoint("BOTTOMLEFT", 14, 14)
+    statsText:SetPoint("BOTTOMRIGHT", -12, 14)
+
+    -- content: search + online toggle
+    local contentLeft = SIDEBAR_W + 16
+
+    searchBox = CreateFrame("EditBox", nil, frame)
+    searchBox:SetSize(320, 28)
+    searchBox:SetPoint("TOPLEFT", contentLeft, -(HEADER_H + 14))
+    searchBox:SetAutoFocus(false)
+    searchBox:SetFont(FONT, 12, "")
+    searchBox:SetTextColor(C.text[1], C.text[2], C.text[3])
+    searchBox:SetTextInsets(28, 8, 0, 0)
+    Tex(searchBox, "BACKGROUND", C.input):SetAllPoints()
+    Border(searchBox, C.border)
+    local mag = searchBox:CreateTexture(nil, "OVERLAY")
+    mag:SetTexture("Interface\\Common\\UI-Searchbox-Icon")
+    mag:SetSize(14, 14)
+    mag:SetPoint("LEFT", 9, -1)
+    mag:SetVertexColor(C.goldDim[1], C.goldDim[2], C.goldDim[3])
+    placeholder = Text(searchBox, 12, { 0.42, 0.38, 0.32 })
+    placeholder:SetPoint("LEFT", 28, 0)
+    placeholder:SetText("Search recipes, members, professions...")
+    searchBox:SetScript("OnTextChanged", function(self)
+        placeholder:SetShown(self:GetText() == "")
+        offset = 0
+        ns.Debounce("search", 0.15, ns.RefreshUI)
+    end)
+    searchBox:SetScript("OnEditFocusGained", function(self) self:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
+    searchBox:SetScript("OnEditFocusLost", function(self) self:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
+    searchBox:SetScript("OnEscapePressed", searchBox.ClearFocus)
+    searchBox:SetScript("OnEnterPressed", searchBox.ClearFocus)
+
+    onlineToggle = CreateFrame("Button", nil, frame)
+    onlineToggle:SetSize(110, 28)
+    onlineToggle:SetPoint("LEFT", searchBox, "RIGHT", 14, 0)
+    local box = CreateFrame("Frame", nil, onlineToggle)
+    box:SetSize(16, 16)
+    box:SetPoint("LEFT")
+    Tex(box, "BACKGROUND", C.input):SetAllPoints()
+    Border(box, C.border)
+    local tick = Tex(box, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 1 })
+    tick:SetPoint("TOPLEFT", 4, -4); tick:SetPoint("BOTTOMRIGHT", -4, 4)
+    tick:Hide()
+    local tlabel = Text(onlineToggle, 12, C.text)
+    tlabel:SetPoint("LEFT", box, "RIGHT", 8, 0)
+    tlabel:SetText("Online only")
+    onlineToggle:SetScript("OnClick", function()
+        onlineOnly = not onlineOnly
+        tick:SetShown(onlineOnly)
+        offset = 0
+        ns.RefreshUI()
+    end)
+    onlineToggle:SetScript("OnEnter", function() box:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
+    onlineToggle:SetScript("OnLeave", function() box:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
+
+    countText = Text(frame, 11, C.muted, "RIGHT")
+    countText:SetPoint("RIGHT", frame, "TOPRIGHT", -20, -(HEADER_H + 28))
+
+    -- list
+    local list = CreateFrame("Frame", nil, frame)
+    list:SetPoint("TOPLEFT", contentLeft, -LIST_TOP)
+    list:SetPoint("TOPRIGHT", -24, -LIST_TOP)
+    list:SetHeight(ROWS * ROW_H)
+    list:EnableMouseWheel(true)
+    list:SetScript("OnMouseWheel", function(_, delta)
+        offset = offset - delta * 3
+        UpdateRows()
+    end)
+
+    for i = 1, ROWS do
+        local row = CreateFrame("Button", nil, list)
+        row:SetHeight(ROW_H)
+        row:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
+        row:SetPoint("TOPRIGHT", 0, -(i - 1) * ROW_H)
+        row:RegisterForClicks("LeftButtonUp")
+
+        row.stripe = Tex(row, "BACKGROUND", C.rowAlt); row.stripe:SetAllPoints()
+        row.hover = Tex(row, "BACKGROUND", C.hover, 1); row.hover:SetAllPoints(); row.hover:Hide()
+        row.accent = Tex(row, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.9 })
+        row.accent:SetPoint("TOPLEFT"); row.accent:SetPoint("BOTTOMLEFT"); row.accent:SetWidth(2); row.accent:Hide()
+
+        row.icon = IconBox(row, 22)
+        row.icon:SetPoint("LEFT", 8, 0)
+
+        row.name = Text(row, 13, C.text)
+        row.name:SetPoint("LEFT", row.icon, "RIGHT", 10, 0)
+        row.name:SetWidth(230)
+
+        row.sub = Text(row, 10, C.muted)
+        row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 0)
+        row.sub:SetWidth(110)
+
+        row.right = Text(row, 12, C.text, "RIGHT")
+        row.right:SetPoint("LEFT", row.sub, "RIGHT", 8, 0)
+        row.right:SetPoint("RIGHT", -10, 0)
+
+        row:SetScript("OnEnter", RowOnEnter)
+        row:SetScript("OnLeave", RowOnLeave)
+        row:SetScript("OnClick", RowOnClick)
+        rows[i] = row
+    end
+
+    emptyText = Text(list, 13, C.muted, "CENTER")
+    emptyText:SetWordWrap(true)
+    emptyText:SetSpacing(4)
+    emptyText:SetPoint("CENTER", 0, 20)
+    emptyText:SetWidth(420)
+
+    -- slim scrollbar
+    slider = CreateFrame("Slider", nil, frame)
+    slider:SetOrientation("VERTICAL")
+    slider:SetWidth(6)
+    slider:SetPoint("TOPLEFT", list, "TOPRIGHT", 9, 0)
+    slider:SetPoint("BOTTOMLEFT", list, "BOTTOMRIGHT", 9, 0)
+    slider:SetValueStep(1)
+    Tex(slider, "BACKGROUND", { 1, 1, 1, 0.05 }):SetAllPoints()
+    local thumb = slider:CreateTexture(nil, "ARTWORK")
+    thumb:SetColorTexture(C.goldDim[1], C.goldDim[2], C.goldDim[3], 0.8)
+    thumb:SetSize(6, 40)
+    slider:SetThumbTexture(thumb)
+    slider:SetScript("OnValueChanged", function(_, value)
+        if updatingSlider then return end
+        offset = math.floor(value + 0.5)
+        UpdateRows()
+    end)
+    slider:EnableMouseWheel(true)
+    slider:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3; UpdateRows() end)
+
+    -- footer
+    local footLine = Tex(frame, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.4 })
+    footLine:SetHeight(1)
+    footLine:SetPoint("BOTTOMLEFT", contentLeft, 30)
+    footLine:SetPoint("BOTTOMRIGHT", -16, 30)
+
+    statusText = Text(frame, 10, C.muted)
+    statusText:SetPoint("BOTTOMLEFT", contentLeft, 11)
+    statusText:SetPoint("BOTTOMRIGHT", -16, 11)
+
+    frame:SetScript("OnShow", function()
+        ns.RequestRoster()
+        ns.RefreshUI()
+    end)
+
+    C_Timer.NewTicker(2, function() if frame:IsShown() then ns.UpdateStatus() end end)
+end
+
+function ns.UpdateStatus()
+    if not statusText then return end
+    local q = ns.QueueLength()
+    if not IsInGuild() then
+        statusText:SetText("Not in a guild")
+    elseif q > 0 then
+        statusText:SetText(("|cffffc75cSharing with guild...|r  %d messages left"):format(q))
+    elseif mode == "recipes" then
+        statusText:SetText("Click a recipe to whisper a crafter   -   Shift-click to link it   -   Hover to see everyone")
+    else
+        statusText:SetText("Click a member to see their recipes")
+    end
+end
+
+function ns.RefreshUI()
+    if not frame or not frame:IsShown() then return end
+    wipe(entries)
+    local q = (searchBox:GetText() or ""):lower():match("^%s*(.-)%s*$")
+
+    if mode == "recipes" then
+        BuildRecipeEntries(q)
+        countText:SetText(("%d recipes"):format(#entries))
+    else
+        BuildMemberEntries(q)
+        countText:SetText(("%d members"):format(#entries))
+    end
+    UpdateSidebar()
+    ns.UpdateStatus()
+    UpdateRows()
+end
+
+function ns.ShowUI(search)
+    if not frame then CreateUI() end
+    frame:Show()
+    if search then
+        mode = "recipes"
+        offset = 0
+        searchBox:SetText(search)
+    end
+    ns.RefreshUI()
+end
+
+function ns.ToggleUI()
+    if frame and frame:IsShown() then
+        frame:Hide()
+    else
+        ns.ShowUI()
+    end
+end
