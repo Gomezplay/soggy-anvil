@@ -25,6 +25,7 @@ Share which profession recipes you know with your guild, and look up who can cra
 - `/anvil clear` - forget all guildmates' data (keeps yours)
 - `/anvil minimap` - show/hide the minimap button
 - `/anvil status` - show what's saved and syncing (handy if something seems off)
+- `/anvil debug` - show every sync message and profession scan in chat (turn it on for both players when testing)
 
 ## How it works
 Data is saved in your SavedVariables, so you can see guildmates' recipes even when they're offline.
@@ -45,5 +46,8 @@ SoggyAnvil/
 - **Testing:** copy the `SoggyAnvil` folder into `World of Warcraft\_forever_\Interface\AddOns\`, then `/reload` in game after each change. `/anvil status` shows what's saved and syncing.
 - **Sync protocol:** described at the top of `Core.lua`. If you change the message format, also change `PREFIX` in `Core.lua`, so old and new versions don't mix their data.
 - **Release zip:** zip the `SoggyAnvil` folder itself (so the zip contains `SoggyAnvil\SoggyAnvil.toc`).
+
+## Troubleshooting
+If guildmates can't see each other's recipes: both run the latest version (old and new versions ignore each other), both type `/anvil debug`, then open a profession window. You should see `-> guild:` and `<- Name:` lines. Send those lines when reporting a bug.
 
 Idea list: reagents in tooltips, a button on the profession window, an "online crafter" alert, crafting request board.

@@ -13,7 +13,7 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local PREFIX = "SoggyAnvil1"
+local PREFIX = "SoggyAnvil2"
 local MAX_MSG = 250
 
 local floor, tinsert, tremove, concat = math.floor, table.insert, table.remove, table.concat
@@ -75,14 +75,18 @@ function ns.RequestRoster()
     end
 end
 
+ns.debug = false
+function ns.Debug(msg)
+    if ns.debug then DEFAULT_CHAT_FRAME:AddMessage("|cff888888[Soggy Anvil debug]|r " .. tostring(msg)) end
+end
+
 function ns.Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cffffc75cThe Soggy Anvil:|r " .. tostring(msg))
 end
 
 local function NormalizeName(name)
     if not name or name == "" then return nil end
-    if not name:find("-", 1, true) then name = name .. "-" .. (myRealm or "") end
-    return name
+    return (name:match("^[^-]+")) or name
 end
 ns.NormalizeName = NormalizeName
 
@@ -205,8 +209,10 @@ local function ProcessQueue()
         return
     end
     if GetTime() < backoffUntil or InCombatLockdown() then return end
+    local nextMsg = ctrlQ[1] or (dataQ[1] and dataQ[1].msg)
+    if nextMsg then ns.Debug("-> guild: " .. nextMsg:sub(1, 60) .. (#nextMsg > 60 and "..." or "")) end
     if #ctrlQ > 0 then
-        if RawSend(ctrlQ[1]) then tremove(ctrlQ, 1) else backoffUntil = GetTime() + 5 end
+        if RawSend(ctrlQ[1]) then tremove(ctrlQ, 1) else backoffUntil = GetTime() + 5; ns.Debug("Send failed (throttled?), retrying in 5s") end
         return
     end
     local item = dataQ[1]
@@ -216,6 +222,7 @@ local function ProcessQueue()
             if item.done then queuedData[item.done] = nil end
         else
             backoffUntil = GetTime() + 5
+            ns.Debug("Send failed (throttled?), retrying in 5s")
         end
     end
 end
@@ -331,48 +338,97 @@ local function TokenFromLink(link, name)
     if name and name ~= "" then return CleanName(name) end
 end
 
+-- Skill level from the character's profession list (works even when the window's info is 0).
+local function SkillFromProfessions(profName)
+    if not GetProfessions or not GetProfessionInfo then return end
+    for _, idx in pairs({ GetProfessions() }) do
+        local name, _, rank, maxRank = GetProfessionInfo(idx)
+        if name == profName then return rank, maxRank end
+    end
+end
+
+-- Does this recipe belong to the profession that's open? Compares IDs first, then names.
+local function RecipeBelongs(T, id, base)
+    if not T.GetProfessionInfoByRecipeID then return true end
+    local ok, pinfo = pcall(T.GetProfessionInfoByRecipeID, id)
+    if not ok or not pinfo then return true end
+    local baseID = base.professionID
+    if baseID and baseID ~= 0 then
+        if pinfo.professionID == baseID or pinfo.parentProfessionID == baseID then return true end
+    end
+    local want = base.professionName
+    for _, n in ipairs({ pinfo.parentProfessionName or "", pinfo.professionName or "" }) do
+        if n ~= "" and (n == want or n:find(want, 1, true) or want:find(n, 1, true)) then return true end
+    end
+    -- nothing to compare with: don't block the scan
+    return not (pinfo.professionName and pinfo.professionName ~= "") and not (pinfo.parentProfessionName and pinfo.parentProfessionName ~= "")
+end
+
 local function ScanRetail()
     local T = C_TradeSkillUI
     if not T or not T.GetAllRecipeIDs then return end
     if (T.IsTradeSkillLinked and T.IsTradeSkillLinked())
-        or (T.IsTradeSkillGuild and T.IsTradeSkillGuild())
-        or (T.IsNPCCrafting and T.IsNPCCrafting()) then
+        or (T.IsTradeSkillGuild and T.IsTradeSkillGuild()) then
+        ns.Debug("Skipped: this is someone else's profession window.")
         return
     end
     local info = T.GetBaseProfessionInfo and T.GetBaseProfessionInfo()
-    if not info or not info.professionName or info.professionName == "" then return end
+    local profName = info and info.professionName
+    if (not profName or profName == "") and GetTradeSkillLine then profName = GetTradeSkillLine() end
+    if not profName or profName == "" or profName == "UNKNOWN" then
+        ns.Debug("Profession window not ready yet (no name).")
+        ns.scanRetries = (ns.scanRetries or 0) + 1
+        if ns.scanRetries <= 5 then C_Timer.After(1, ns.Scan) end
+        return
+    end
+    info = info or {}
+    info.professionName = profName
+
+    local ids = T.GetAllRecipeIDs()
+    if not ids or #ids == 0 then
+        ns.Debug(profName .. ": recipe list is empty so far, retrying...")
+        ns.scanRetries = (ns.scanRetries or 0) + 1
+        if ns.scanRetries <= 5 then C_Timer.After(1, ns.Scan) end
+        return
+    end
+
+    -- Right after switching professions the list can still hold the previous one's recipes.
+    -- Check a few recipes; if most don't belong, wait a moment and try again.
+    local checked, wrong = 0, 0
+    for i = 1, math.min(5, #ids) do
+        checked = checked + 1
+        if not RecipeBelongs(T, ids[i], info) then wrong = wrong + 1 end
+    end
+    if wrong > checked / 2 and (ns.scanRetries or 0) < 4 then
+        ns.Debug(("%s: list still looks like another profession (%d/%d), retrying..."):format(profName, wrong, checked))
+        ns.scanRetries = (ns.scanRetries or 0) + 1
+        C_Timer.After(0.7, ns.Scan)
+        return
+    end
+    ns.scanRetries = 0
+
+    local learned = {}
+    for _, id in ipairs(ids) do
+        local ok, r = pcall(T.GetRecipeInfo, id)
+        if ok and r and r.learned then learned[#learned + 1] = id end
+    end
+
     local skill, max = info.skillLevel or 0, info.maxSkillLevel or 0
     local child = T.GetChildProfessionInfo and T.GetChildProfessionInfo()
     if child and child.maxSkillLevel and child.maxSkillLevel > 0 then
         skill, max = child.skillLevel or 0, child.maxSkillLevel
     end
-    local ids = T.GetAllRecipeIDs()
-    if not ids or #ids == 0 then
-        ns.scanRetries = (ns.scanRetries or 0) + 1
-        if ns.scanRetries <= 5 then C_Timer.After(1, ns.Scan) end
+    if (max or 0) == 0 then
+        local r, m = SkillFromProfessions(profName)
+        if r then skill, max = r, m end
+    end
+
+    ns.Debug(("%s: %d recipes in window, %d learned, skill %d/%d"):format(profName, #ids, #learned, skill or 0, max or 0))
+    if #learned == 0 then
+        ns.Debug(profName .. ": no learned recipes found - nothing to share.")
         return
     end
-    -- Right after switching professions the list can still hold the previous one's recipes.
-    if T.GetProfessionInfoByRecipeID then
-        local ok, pinfo = pcall(T.GetProfessionInfoByRecipeID, ids[1])
-        if ok and pinfo then
-            local a, b, want = pinfo.professionName, pinfo.parentProfessionName, info.professionName
-            local known = (a and a ~= "") or (b and b ~= "")
-            local match = (a and a ~= "" and a:find(want, 1, true)) or (b and b ~= "" and b:find(want, 1, true))
-            if known and not match then
-                ns.scanRetries = (ns.scanRetries or 0) + 1
-                if ns.scanRetries <= 5 then C_Timer.After(0.7, ns.Scan) end
-                return
-            end
-        end
-    end
-    ns.scanRetries = 0
-    local learned = {}
-    for _, id in ipairs(ids) do
-        local r = T.GetRecipeInfo(id)
-        if r and r.learned then learned[#learned + 1] = id end
-    end
-    ns.StoreMine(info.professionName, skill, max, learned, false)
+    ns.StoreMine(profName, skill, max, learned, false)
 end
 
 local function ScanClassicTrade()
@@ -421,11 +477,14 @@ local function ScanClassicCraft()
     ns.StoreMine(name, rank or 0, max or 0, list, true)
 end
 
+local scanErrorShown = false
 local function Scan()
-    if C_TradeSkillUI and C_TradeSkillUI.GetAllRecipeIDs then
-        ScanRetail()
-    else
-        ScanClassicTrade()
+    local fn = (C_TradeSkillUI and C_TradeSkillUI.GetAllRecipeIDs) and ScanRetail or ScanClassicTrade
+    local ok, err = pcall(fn)
+    if not ok and not scanErrorShown then
+        scanErrorShown = true
+        ns.Print("|cffff5555Couldn't read the profession window:|r " .. tostring(err))
+        ns.Print("Please send this message to whoever maintains The Soggy Anvil.")
     end
 end
 ns.Scan = Scan
@@ -541,6 +600,7 @@ handlers.D = function(sender, char, prof, ts, skill, max, idx, total, data)
     end
     c.guild, c.owner, c.updated = ns.guild, sender, GetServerTime()
     c.profs[prof] = { ts = ts, skill = skill, max = max, recipes = recipes }
+    ns.Print(("Got %s's %s recipes (%d)."):format(char, prof, #recipes))
     RefreshUISoon()
 end
 
@@ -549,6 +609,11 @@ local function OnAddonMessage(prefix, msg, channel, sender)
     sender = NormalizeName(sender)
     if sender == myKey then return end
     local fields = { strsplit("^", msg) }
+    if fields[1] == "D" then
+        ns.Debug(("<- %s: recipes for %s %s (part %s of %s)"):format(sender, tostring(fields[2]), tostring(fields[3]), tostring(fields[7]), tostring(fields[8])))
+    else
+        ns.Debug(("<- %s: %s"):format(sender, msg:sub(1, 80)))
+    end
     local h = handlers[fields[1]]
     if h then h(sender, unpack(fields, 2)) end
 end
@@ -565,6 +630,7 @@ end
 -- Guild roster
 ---------------------------------------------------------------------------
 local Startup
+local started = false
 local function RebuildRoster()
     wipe(ns.roster)
     ns.rosterHasOffline = false
@@ -594,7 +660,6 @@ function ns.Sync()
     AnnounceAll()
 end
 
-local started = false
 function Startup()
     ns.guild = IsInGuild() and GetGuildInfo("player") or nil
     if not ns.guild then return end
@@ -616,8 +681,20 @@ f:SetScript("OnEvent", function(_, event, ...)
         DB = SoggyAnvilDB
         DB.chars = DB.chars or {}
         DB.mine = DB.mine or {}
-        myRealm = GetNormalizedRealmName() or (GetRealmName() or ""):gsub("[%s%-]", "")
-        myKey = UnitName("player") .. "-" .. myRealm
+        myRealm = ""
+        myKey = NormalizeName(UnitName("player"))
+        -- older saves used "Name-Server" keys (or "Name-" on Forever): fold them into plain names
+        for _, tbl in ipairs({ DB.chars, DB.mine }) do
+            local old = {}
+            for key in pairs(tbl) do
+                if NormalizeName(key) ~= key then old[#old + 1] = key end
+            end
+            for _, key in ipairs(old) do
+                local short = NormalizeName(key)
+                if tbl[short] == nil then tbl[short] = tbl[key] end
+                tbl[key] = nil
+            end
+        end
         DB.mine[myKey] = true
         RegisterPrefix(PREFIX)
         if ns.CreateMinimapButton then ns.CreateMinimapButton() end
@@ -667,8 +744,12 @@ SlashCmdList.SOGGYANVIL = function(msg)
         end
         ns.Print("Cleared all guildmates' data. Type /anvil sync to fetch it again.")
         RefreshUISoon()
+    elseif msg == "debug" then
+        ns.debug = not ns.debug
+        ns.Print("Debug mode " .. (ns.debug and "ON - sync messages and scans will show in chat." or "off."))
+        if ns.debug then ns.Scan() end
     elseif msg == "status" then
-        ns.Print("Guild: " .. tostring(ns.guild) .. "  |  messages waiting to send: " .. ns.QueueLength())
+        ns.Print("Version 1.1 - you are '" .. tostring(myKey) .. "', guild: " .. tostring(ns.guild) .. ", messages waiting to send: " .. ns.QueueLength())
         local n = 0
         for _, v in ipairs(ns.VisibleChars()) do
             n = n + 1
@@ -689,5 +770,6 @@ SlashCmdList.SOGGYANVIL = function(msg)
         ns.Print("  /anvil clear - forget all guildmates' data (keeps yours)")
         ns.Print("  /anvil minimap - show/hide the minimap button")
         ns.Print("  /anvil status - show what's saved and syncing")
+        ns.Print("  /anvil debug - show sync messages in chat (for troubleshooting)")
     end
 end
