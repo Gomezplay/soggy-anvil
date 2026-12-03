@@ -128,6 +128,7 @@ local navButtons, profButtons, rows = {}, {}, {}
 local entries = {}
 local profFilter          -- nil = all professions
 local mode = "recipes"    -- or "members"
+local entriesMode = "recipes" -- the view the current list was built for
 local onlineOnly = false
 local offset = 0
 local updatingSlider = false
@@ -136,6 +137,7 @@ local updatingSlider = false
 -- Helpers
 ---------------------------------------------------------------------------
 local function ShortName(key)
+    if type(key) ~= "string" then return "?" end
     if Ambiguate then return Ambiguate(key, "guild") end
     return key:match("^[^-]+") or key
 end
@@ -249,6 +251,15 @@ local function BuildMemberEntries(q)
             end
         end
     end
+    if not profFilter then
+        local listed = {}
+        for _, e in ipairs(entries) do listed[e.key] = true end
+        for _, name in ipairs(ns.ActivePeers()) do
+            if not listed[name] and (not onlineOnly or ns.IsOnline(name)) and Matches(q, ShortName(name)) then
+                entries[#entries + 1] = { key = name, c = { profs = {} }, profs = {}, noData = true }
+            end
+        end
+    end
     table.sort(entries, function(a, b)
         local oa, ob = ns.IsOnline(a.key) and 1 or 0, ns.IsOnline(b.key) and 1 or 0
         if oa ~= ob then return oa > ob end
@@ -282,11 +293,12 @@ local function UpdateRows()
         local row = rows[i]
         local e = entries[i + offset]
         row.entry = e
+        row.entryMode = entriesMode
         if not e then
             row:Hide()
         else
             row.stripe:SetShown((i + offset) % 2 == 0)
-            if mode == "recipes" then
+            if entriesMode == "recipes" then
                 row.icon.icon:SetTexture((e.id and ns.RecipeIcon(e.id)) or ProfIcon(e.prof))
                 row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 row.name:SetText(e.name)
@@ -307,13 +319,24 @@ local function UpdateRows()
                     row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 end
                 row.name:SetText(ColoredName(e.key))
-                row.sub:SetText(ns.IsOnline(e.key) and "|cff5fd35fOnline|r" or "Offline")
+                local peer = ns.peers[e.key]
+                local sub = ns.IsOnline(e.key) and "|cff5fd35fOnline|r" or "Offline"
+                if e.key == ns.MyKey() then
+                    sub = sub .. "  |c" .. MUTED_HEX .. "(you)|r"
+                elseif peer then
+                    sub = sub .. "  |c" .. MUTED_HEX .. "v" .. peer.version .. "|r"
+                end
+                row.sub:SetText(sub)
                 local parts = {}
                 for _, prof in ipairs(e.profs) do
                     local p = e.c.profs[prof]
                     parts[#parts + 1] = ("%s %s |c%s%d/%d|r"):format(InlineIcon(ProfIcon(prof), 14), prof, MUTED_HEX, p.skill or 0, p.max or 0)
                 end
-                row.right:SetText(table.concat(parts, "    "))
+                if e.noData then
+                    row.right:SetText("|c" .. MUTED_HEX .. "Has the addon - no profession window opened yet|r")
+                else
+                    row.right:SetText(table.concat(parts, "    "))
+                end
             end
             row:Show()
         end
@@ -347,7 +370,7 @@ local function RowOnEnter(self)
     self.hover:Show()
     self.accent:Show()
     local e = self.entry
-    if not e then return end
+    if not e or self.entryMode ~= mode then return end
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     if mode == "recipes" then
         local ok = e.id and pcall(GameTooltip.SetHyperlink, GameTooltip, "spell:" .. e.id)
@@ -369,6 +392,14 @@ local function RowOnEnter(self)
             GameTooltip:AddDoubleLine(InlineIcon(ProfIcon(prof)) .. " " .. prof,
                 ("%d/%d  -  %d recipes"):format(p.skill or 0, p.max or 0, #(p.recipes or {})), 1, 1, 1, 0.7, 0.7, 0.7)
         end
+        if e.noData then
+            GameTooltip:AddLine("Has The Soggy Anvil but hasn't shared recipes yet.", 1, 1, 1, true)
+            GameTooltip:AddLine("They need to open their profession windows once.", 0.8, 0.8, 0.8, true)
+        end
+        local peer = ns.peers[e.key]
+        if peer then
+            GameTooltip:AddLine("The Soggy Anvil v" .. peer.version, 0.6, 0.6, 0.6)
+        end
         if e.c.updated then
             GameTooltip:AddLine("Last received " .. date("%Y-%m-%d %H:%M", e.c.updated), 0.6, 0.6, 0.6)
         end
@@ -386,7 +417,7 @@ end
 
 local function RowOnClick(self)
     local e = self.entry
-    if not e then return end
+    if not e or self.entryMode ~= mode then return end
     if mode == "recipes" then
         if IsShiftKeyDown() then
             InsertLink((e.id and ns.SpellLink(e.id)) or e.name)
@@ -499,7 +530,8 @@ local function UpdateSidebar()
     for _, v in ipairs(ns.VisibleChars()) do
         for _, p in pairs(v.c.profs) do recipes = recipes + #(p.recipes or {}) end
     end
-    statsText:SetText(("|cffffc75c%d|r members sharing\n|cffffc75c%d|r recipes known"):format(members, recipes))
+    local peers = #ns.ActivePeers()
+    statsText:SetText(("|cffffc75c%d|r members sharing\n|cffffc75c%d|r recipes known\n|cffffc75c%d|r online with the addon"):format(members, recipes, peers))
     subtitle:SetText((ns.guild and ("<" .. ns.guild .. ">") or "No guild") .. "   |c" .. MUTED_HEX .. "Mrglglgl! Guild crafting directory|r")
 end
 
@@ -753,8 +785,16 @@ function ns.UpdateStatus()
     local q = ns.QueueLength()
     if not IsInGuild() then
         statusText:SetText("Not in a guild")
+    elseif ns.LinkState() == "paused" then
+        local _, why = ns.LinkState()
+        statusText:SetText("|cffffc75cSending paused|r - " .. tostring(why) .. ". It continues by itself.")
+    elseif ns.LinkState() == "failing" then
+        local _, why = ns.LinkState()
+        statusText:SetText("|cffff5555The game is refusing addon messages|r (" .. tostring(why) .. ") - type /anvil status")
     elseif q > 0 then
         statusText:SetText(("|cffffc75cSharing with guild...|r  %d messages left"):format(q))
+    elseif ns.LinkState() == "waiting" then
+        statusText:SetText("Listening for guildmates with The Soggy Anvil...   Type /anvil status for details")
     elseif mode == "recipes" then
         statusText:SetText("Click a recipe to whisper a crafter   -   Shift-click to link it   -   Hover to see everyone")
     else
@@ -767,6 +807,7 @@ function ns.RefreshUI()
     wipe(entries)
     local q = (searchBox:GetText() or ""):lower():match("^%s*(.-)%s*$")
 
+    entriesMode = mode
     if mode == "recipes" then
         BuildRecipeEntries(q)
         countText:SetText(("%d recipes"):format(#entries))

@@ -1,33 +1,64 @@
 -- The Soggy Anvil: share profession recipes with your guild (made for Murloc Bath Water).
 --
--- How syncing works (all over the hidden GUILD addon channel):
---   R                                  "roll call" - everyone online announces what they have
+-- How syncing works (all over the hidden GUILD addon channel, prefix "SoggyAnvil2"):
+--   H^version                          "hello, I run The Soggy Anvil <version>"
+--   R                                  "roll call" - everyone online says hello and announces what they have
 --   V^char^prof^ts^skill^max           "I have data for char/prof, last changed at ts"
---   Q^char^prof                        "please send char/prof" (only sent if your copy is older)
+--   Q^char^prof[^ts^1,4,7]             "please send char/prof" - or only the listed parts of version ts
 --   D^char^prof^ts^skill^max^i^n^ids   one chunk (i of n) of the recipe list
 --   L^char^prof1,prof2                 the full list of professions that char currently has
+--   A^char                             "please announce (V) everything you have for char" (sent when an L
+--                                      names a profession we have nothing for - the V was probably lost)
 --
 -- Recipe IDs are spell IDs sent in base 36 to keep messages short. If an ID can't be
 -- found (some Classic recipes), the recipe name is sent instead, prefixed with "~".
+--
+-- Version 1.2 keeps the same prefix and messages as 1.1, so both versions work together.
+-- Unknown message types are ignored, which is how 1.1 treats "H".
 
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
+local VERSION = "1.2.0"
+ns.VERSION = VERSION
+
 local PREFIX = "SoggyAnvil2"
 local MAX_MSG = 250
+
+-- Sending pace: a small burst, then one message every 1.2 seconds (Forever's limits are tight).
+local BUCKET_MAX, REFILL_SECONDS = 4, 1.2
+-- How long to wait for a requested recipe list before asking again, and how often.
+local REQUEST_TIMEOUT, REQUEST_TRIES = 30, 8
+-- Every ~10 minutes everyone repeats a short "here's what I have", so anything missed gets picked up.
+local HEARTBEAT_SECONDS = 600
 
 local floor, tinsert, tremove, concat = math.floor, table.insert, table.remove, table.concat
 
 ns.roster = {}
 ns.guild = nil
+ns.peers = {}   -- [name] = { seen = GetTime(), version = "1.2.0" or "1.1" }
+ns.stats = { sent = 0, failed = 0, received = 0, echo = 0, secret = 0 }
 
-local DB, myKey, myRealm
+local DB, myKey
 
 ---------------------------------------------------------------------------
 -- Client compatibility helpers
 ---------------------------------------------------------------------------
 local SendAddon = (C_ChatInfo and C_ChatInfo.SendAddonMessage) or SendAddonMessage
 local RegisterPrefix = (C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix) or RegisterAddonMessagePrefix
+
+-- Newer clients can hand addons "secret" values that can't be compared or read.
+local function IsSecret(v)
+    return issecretvalue ~= nil and issecretvalue(v) == true
+end
+
+local function AnySecret(...)
+    if not issecretvalue then return false end
+    for i = 1, select("#", ...) do
+        if issecretvalue((select(i, ...))) then return true end
+    end
+    return false
+end
 
 local nameCache = {}
 function ns.SpellName(id)
@@ -75,17 +106,49 @@ function ns.RequestRoster()
     end
 end
 
-ns.debug = false
-function ns.Debug(msg)
-    if ns.debug then DEFAULT_CHAT_FRAME:AddMessage("|cff888888[Soggy Anvil debug]|r " .. tostring(msg)) end
+local function CurrentGuild()
+    if not IsInGuild() then return nil end
+    local g = GetGuildInfo("player")
+    if g == "" then return nil end
+    return g
 end
+
+---------------------------------------------------------------------------
+-- Chat output and the flight recorder
+--
+-- Every sync event is written to SoggyAnvilDB.log (the last 500 lines), so a problem
+-- can be read from the save file after /reload. /anvil debug also shows it in chat.
+---------------------------------------------------------------------------
+local LOG_MAX = 500
+local earlyLog = {}
+ns.debug = false
+
+function ns.Log(fmt, ...)
+    local ok, text = pcall(string.format, fmt, ...)
+    if not ok then text = tostring(fmt) end
+    local line = date("%H:%M:%S ") .. text
+    local log = (DB and DB.log) or earlyLog
+    log[#log + 1] = line
+    if #log > LOG_MAX + 100 then
+        local keep = {}
+        for i = #log - LOG_MAX + 1, #log do keep[#keep + 1] = log[i] end
+        if DB and DB.log == log then DB.log = keep else earlyLog = keep end
+    end
+    if ns.debug and DEFAULT_CHAT_FRAME then
+        DEFAULT_CHAT_FRAME:AddMessage("|cff888888[Anvil]|r " .. text)
+    end
+end
+
+function ns.Debug(msg) ns.Log("%s", tostring(msg)) end
 
 function ns.Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cffffc75cThe Soggy Anvil:|r " .. tostring(msg))
 end
 
+-- Character keys are plain names. WoW Forever often gives an empty server name,
+-- and everyone in a guild is on the same server.
 local function NormalizeName(name)
-    if not name or name == "" then return nil end
+    if type(name) ~= "string" or name == "" then return nil end
     return (name:match("^[^-]+")) or name
 end
 ns.NormalizeName = NormalizeName
@@ -96,7 +159,7 @@ ns.NormalizeName = NormalizeName
 local DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 local function EncodeToken(t)
     if type(t) == "number" then
-        local s, n = "", t
+        local s, n = "", floor(t)
         repeat
             local d = n % 36
             s = DIGITS:sub(d + 1, d + 1) .. s
@@ -108,7 +171,10 @@ local function EncodeToken(t)
 end
 
 local function DecodeToken(s)
-    if s:sub(1, 1) == "~" then return s:sub(2) end
+    if s:sub(1, 1) == "~" then
+        local name = s:sub(2)
+        return name ~= "" and name or nil
+    end
     return tonumber(s, 36)
 end
 
@@ -125,6 +191,14 @@ local function SortTokens(a, b)
     local ta, tb = type(a), type(b)
     if ta ~= tb then return ta == "number" end
     return a < b
+end
+
+-- Profession names can differ slightly between game functions (e.g. "Cooking" vs
+-- "Classic Cooking"), so treat names that contain each other as the same profession.
+local function SameProf(a, b)
+    if a == b then return true end
+    if a == "" or b == "" then return false end
+    return a:find(b, 1, true) ~= nil or b:find(a, 1, true) ~= nil
 end
 
 ---------------------------------------------------------------------------
@@ -146,8 +220,8 @@ function ns.DB() return DB end
 -- Characters that belong to the current guild and should be shown.
 function ns.VisibleChars()
     local out = {}
-    if not ns.guild then return out end
-    -- Only trust the roster for filtering out ex-members if it actually lists offline people.
+    if not ns.guild or not DB then return out end
+    -- Only trust the roster for hiding ex-members if it actually lists offline people.
     local useRoster = ns.rosterHasOffline
     local me = DB.chars[myKey]
     if me then me.guild = ns.guild end
@@ -161,8 +235,30 @@ end
 
 function ns.IsOnline(key)
     if key == myKey then return true end
+    -- Heard from them in the last 10 minutes: online, even if the roster hasn't caught up yet.
+    local p = ns.peers[key]
+    if p and GetTime() - p.seen < 600 then return true end
     local r = ns.roster[key]
-    return r and r.online
+    return r ~= nil and r.online == true
+end
+
+-- Guildmates running the addon that we heard from in the last 15 minutes.
+function ns.ActivePeers()
+    local out, now = {}, GetTime()
+    for name, p in pairs(ns.peers) do
+        if now - p.seen < 900 then out[#out + 1] = name end
+    end
+    table.sort(out)
+    return out
+end
+
+-- "ok": we've heard the guild addon channel working; "waiting": nothing heard yet; "paused": chat lockdown
+function ns.LinkState()
+    if ns.pausedReason then return "paused", ns.pausedReason end
+    local now = GetTime()
+    if (ns.lastEcho and now - ns.lastEcho < 900) or #ns.ActivePeers() > 0 then return "ok" end
+    if ns.stats.failed > 0 and ns.stats.sent == 0 then return "failing", ns.lastSendError end
+    return "waiting"
 end
 
 ---------------------------------------------------------------------------
@@ -184,63 +280,113 @@ local function RefreshUISoon()
 end
 
 ---------------------------------------------------------------------------
--- Send queue (1 message per second to stay under Blizzard's addon throttle)
+-- Send queue
 ---------------------------------------------------------------------------
-local ctrlQ, dataQ, queuedData = {}, {}, {}
-local backoffUntil = 0
+local ctrlQ, dataQ = {}, {}
+local queuedData = {}   -- [char^prof] = true while its chunks are waiting to go out
+local sentAt = {}       -- [char^prof] = GetTime() when its last chunk went out
+local tokens, lastRefill = BUCKET_MAX, nil
+local failStreak, holdUntil = 0, 0
+
+local resultNames
+local function ResultName(code)
+    if not resultNames then
+        resultNames = {}
+        local enum = Enum and Enum.SendAddonMessageResult
+        if type(enum) == "table" then
+            for k, v in pairs(enum) do resultNames[v] = k end
+        end
+    end
+    return resultNames[code] or ("code " .. tostring(code))
+end
 
 local function RawSend(msg)
     local ok, r = pcall(SendAddon, PREFIX, msg, "GUILD")
-    if not ok or r == false then return false end
-    if type(r) == "number" and r ~= 0 then return false end
+    if not ok then return false, "error: " .. tostring(r) end
+    if IsSecret(r) or r == nil or r == true then return true end
+    if r == false then return false, "refused" end
+    if type(r) == "number" and r ~= 0 then return false, ResultName(r) end
     return true
 end
 
+local function Describe(msg)
+    local t, a, b, _, _, _, i, n = strsplit("^", msg)
+    if t == "D" then return ("D %s/%s part %s of %s"):format(tostring(a), tostring(b), tostring(i), tostring(n)) end
+    return msg:sub(1, 80)
+end
+
+local function ChatLocked()
+    if InCombatLockdown and InCombatLockdown() then return "in combat" end
+    if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown then
+        local ok, locked = pcall(C_ChatInfo.InChatMessagingLockdown)
+        if not ok or IsSecret(locked) or locked == true then return "chat is locked by the game" end
+    end
+end
+
 local function QueueCtrl(msg)
-    for _, m in ipairs(ctrlQ) do if m == msg then return end end
-    ctrlQ[#ctrlQ + 1] = msg
+    for _, item in ipairs(ctrlQ) do if item.msg == msg then return end end
+    ctrlQ[#ctrlQ + 1] = { msg = msg }
 end
 
 function ns.QueueLength() return #ctrlQ + #dataQ end
 
 local function ProcessQueue()
     if not IsInGuild() then
-        wipe(ctrlQ); wipe(dataQ); wipe(queuedData)
+        if #ctrlQ + #dataQ > 0 then
+            wipe(ctrlQ); wipe(dataQ); wipe(queuedData)
+        end
         return
     end
-    if GetTime() < backoffUntil or InCombatLockdown() then return end
-    local nextMsg = ctrlQ[1] or (dataQ[1] and dataQ[1].msg)
-    if nextMsg then ns.Debug("-> guild: " .. nextMsg:sub(1, 60) .. (#nextMsg > 60 and "..." or "")) end
-    if #ctrlQ > 0 then
-        if RawSend(ctrlQ[1]) then tremove(ctrlQ, 1) else backoffUntil = GetTime() + 5; ns.Debug("Send failed (throttled?), retrying in 5s") end
+    local now = GetTime()
+    lastRefill = lastRefill or now
+    tokens = math.min(BUCKET_MAX, tokens + (now - lastRefill) / REFILL_SECONDS)
+    lastRefill = now
+    if #ctrlQ + #dataQ == 0 or now < holdUntil then return end
+
+    local locked = ChatLocked()
+    if locked then
+        if ns.pausedReason ~= locked then ns.Log("Sending paused: %s", locked) end
+        ns.pausedReason = locked
         return
+    elseif ns.pausedReason then
+        ns.Log("Sending resumed")
+        ns.pausedReason = nil
     end
-    local item = dataQ[1]
-    if item then
-        if RawSend(item.msg) then
-            tremove(dataQ, 1)
-            if item.done then queuedData[item.done] = nil end
+
+    while tokens >= 1 do
+        local q = (#ctrlQ > 0) and ctrlQ or dataQ
+        local item = q[1]
+        if not item then return end
+        local ok, why = RawSend(item.msg)
+        if ok then
+            tremove(q, 1)
+            tokens = tokens - 1
+            failStreak = 0
+            ns.stats.sent = ns.stats.sent + 1
+            ns.lastSendError = nil
+            if item.done then
+                queuedData[item.done] = nil
+                sentAt[item.done] = now
+            end
+            ns.Log("-> %s", Describe(item.msg))
         else
-            backoffUntil = GetTime() + 5
-            ns.Debug("Send failed (throttled?), retrying in 5s")
+            failStreak = failStreak + 1
+            local wait = math.min(30, 2 ^ failStreak)
+            holdUntil = now + wait
+            ns.stats.failed = ns.stats.failed + 1
+            ns.lastSendError = why
+            ns.Log("Send FAILED (%s), retrying in %ds: %s", tostring(why), wait, Describe(item.msg))
+            return
         end
     end
 end
 
-local function SendProf(char, prof)
-    local key = char .. "^" .. prof
-    if queuedData[key] then return end
-    local c = DB.chars[char]
-    local p = c and c.profs[prof]
-    if not p then return end
-
-    local head = ("D^%s^%s^%d^%d^%d^"):format(char, prof, p.ts or 0, p.skill or 0, p.max or 0)
-    local budget = MAX_MSG - #head - 8
+local function BuildChunks(p)
     local chunks, cur, curLen = {}, {}, 0
     for _, t in ipairs(p.recipes or {}) do
         local s = EncodeToken(t)
         local add = #s + (curLen > 0 and 1 or 0)
-        if curLen + add > budget and #cur > 0 then
+        if curLen + add > MAX_MSG - 100 and #cur > 0 then
             chunks[#chunks + 1] = concat(cur, ",")
             cur, curLen, add = {}, 0, #s
         end
@@ -248,12 +394,37 @@ local function SendProf(char, prof)
         curLen = curLen + add
     end
     chunks[#chunks + 1] = concat(cur, ",")
+    return chunks
+end
 
-    queuedData[key] = true
+-- Queue a recipe list for sending. `parts` (optional) = { [index] = true } to resend only those parts.
+local function SendProf(char, prof, parts)
+    local key = char .. "^" .. prof
+    if queuedData[key] then return end -- the whole list is already on its way
+    local c = DB.chars[char]
+    local p = c and c.profs[prof]
+    if not p then return end
+    if not parts and sentAt[key] and GetTime() - sentAt[key] < 8 then return end -- just sent it to everyone
+
+    local head = ("D^%s^%s^%d^%d^%d^"):format(char, prof, p.ts or 0, p.skill or 0, p.max or 0)
+    local chunks = BuildChunks(p)
     local total = #chunks
+    local items = {}
     for i, chunk in ipairs(chunks) do
-        dataQ[#dataQ + 1] = { msg = head .. i .. "^" .. total .. "^" .. chunk, done = (i == total) and key or nil }
+        if not parts or parts[i] then
+            local msg = head .. i .. "^" .. total .. "^" .. chunk
+            local dup = false
+            for _, q in ipairs(dataQ) do if q.msg == msg then dup = true; break end end
+            if not dup then items[#items + 1] = { msg = msg } end
+        end
     end
+    if #items == 0 then return end
+    if not parts then
+        queuedData[key] = true
+        items[#items].done = key
+    end
+    for _, item in ipairs(items) do dataQ[#dataQ + 1] = item end
+    ns.Log("Queued %s/%s: %d recipes, %d of %d parts", char, prof, #(p.recipes or {}), #items, total)
 end
 
 local function Announce(char, prof)
@@ -264,10 +435,11 @@ local function Announce(char, prof)
 end
 
 local function AnnounceAll()
+    QueueCtrl("H^" .. VERSION)
     for char in pairs(DB.mine) do
         local c = DB.chars[char]
         if c and c.guild == ns.guild then
-            if c.profList then
+            if c.profList and #c.profList > 0 then
                 QueueCtrl("L^" .. char .. "^" .. concat(c.profList, ","))
             end
             for prof in pairs(c.profs) do Announce(char, prof) end
@@ -279,9 +451,9 @@ end
 -- Storing my own scans
 ---------------------------------------------------------------------------
 function ns.StoreMine(prof, skill, max, list, merge)
-    if not prof or prof == "" then return end
+    if not prof or prof == "" or not DB then return end
     prof = CleanName(prof)
-    if not ns.guild and IsInGuild() then ns.guild = GetGuildInfo("player") end
+    ns.guild = ns.guild or CurrentGuild()
     local c = ns.GetChar(myKey, true)
     c.guild = ns.guild or c.guild
     local p = c.profs[prof]
@@ -295,11 +467,12 @@ function ns.StoreMine(prof, skill, max, list, merge)
     for _, t in ipairs(list) do add(t) end
     table.sort(out, SortTokens)
 
-    local oldSig = p and p.recipes and concat((function()
+    local oldSig
+    if p and p.recipes then
         local tmp = {}
         for i, t in ipairs(p.recipes) do tmp[i] = TokenKey(t) end
-        return tmp
-    end)(), ",")
+        oldSig = concat(tmp, ",")
+    end
     local newTmp = {}
     for i, t in ipairs(out) do newTmp[i] = TokenKey(t) end
     local newSig = concat(newTmp, ",")
@@ -316,13 +489,14 @@ function ns.StoreMine(prof, skill, max, list, merge)
         changed = true
         ns.Print(("Saved %d %s recipes%s."):format(#out, prof,
             IsInGuild() and " - sharing with your guild" or " (join a guild to share them)"))
+        ns.Log("Saved my %s: %d recipes (ts %d)", prof, #out, p.ts)
     end
     if p.skill ~= skill or p.max ~= max then
         p.skill, p.max = skill, max
         changed = true
     end
     if changed then
-        Debounce("announce:" .. prof, 5, function() Announce(myKey, prof) end)
+        Debounce("announce:" .. prof, 3, function() Announce(myKey, prof) end)
         RefreshUISoon()
     end
 end
@@ -489,91 +663,270 @@ local function Scan()
 end
 ns.Scan = Scan
 
--- Drop professions this character no longer has (clients with GetProfessions only).
-local function PruneMyProfs()
-    if not GetProfessions or not GetProfessionInfo then return end
-    local c = ns.GetChar(myKey, true)
-    local have, list = {}, {}
+-- The professions this character has, from the game's profession list.
+local function MyProfessionNames()
+    local list = {}
+    if not GetProfessions or not GetProfessionInfo then return list end
     for _, idx in pairs({ GetProfessions() }) do
-        local pname = GetProfessionInfo(idx)
-        if pname then
-            pname = CleanName(pname)
-            have[pname] = true
-            list[#list + 1] = pname
-        end
-    end
-    if #list == 0 then return end -- data probably not loaded yet; don't wipe anything
-    for prof in pairs(c.profs) do
-        if not have[prof] then c.profs[prof] = nil end
+        local ok, pname = pcall(GetProfessionInfo, idx)
+        if ok and type(pname) == "string" and pname ~= "" then list[#list + 1] = CleanName(pname) end
     end
     table.sort(list)
-    c.profList = list
+    return list
+end
+
+-- Drop professions this character no longer has. Only when the game's list is loaded,
+-- and names are compared loosely so a naming difference never deletes real data.
+local function PruneMyProfs()
+    local list = MyProfessionNames()
+    if #list == 0 then return end
+    local c = ns.GetChar(myKey, true)
+    for prof in pairs(c.profs) do
+        local keep = false
+        for _, have in ipairs(list) do
+            if SameProf(prof, have) then keep = true; break end
+        end
+        if not keep then
+            c.profs[prof] = nil
+            ns.Log("Removed my %s (no longer learned)", prof)
+        end
+    end
+    -- What others are told: the game's names plus the names my saved lists use.
+    local told, seen = {}, {}
+    for _, n in ipairs(list) do if not seen[n] then seen[n] = true; told[#told + 1] = n end end
+    for prof in pairs(c.profs) do if not seen[prof] then seen[prof] = true; told[#told + 1] = prof end end
+    table.sort(told)
+    c.profList = told
 end
 
 ---------------------------------------------------------------------------
 -- Receiving
 ---------------------------------------------------------------------------
-local incoming = {}
-local seenQ = {}
-local lastRollReply = 0
+local incoming = {}   -- [char^prof^ts] = { parts = {}, n = 0, t = started, last = last part }
+local seenQ = {}      -- [char^prof] = GetTime() when anyone last asked for it
+local wanted = {}     -- [char^prof] = { ts = newest announced, asked = GetTime(), tries = n }
+local lastRollReply = -100
 
-local function RequestProf(char, prof)
-    local key = char .. "^" .. prof
-    -- Small random delay so that if several people need it, only one asks.
-    Debounce("req:" .. key, 1 + math.random() * 3, function()
-        local t = seenQ[key]
-        if t and GetTime() - t < 60 then return end
-        seenQ[key] = GetTime()
-        QueueCtrl("Q^" .. key)
+local arrived = {}
+local function NoteArrived(char, prof, n)
+    arrived[#arrived + 1] = ("%s's %s (%d)"):format(char, prof, n)
+    Debounce("arrived", 4, function()
+        if #arrived > 0 then
+            ns.Print("Got recipes: " .. concat(arrived, ", ") .. ".")
+            wipe(arrived)
+        end
     end)
+end
+
+local function MissingParts(key, ts)
+    local buf = incoming[key .. "^" .. ts]
+    if not buf or not buf.total then return nil end
+    local missing = {}
+    for i = 1, buf.total do
+        if buf.parts[i] == nil then missing[#missing + 1] = i end
+    end
+    if #missing == 0 or #missing > 40 then return nil end
+    return concat(missing, ",")
+end
+
+local function AskNow(key)
+    local w = wanted[key]
+    if not w then return end
+    local char = key:match("^([^%^]+)")
+    local c = char and DB.chars[char]
+    local owner = c and c.owner
+    if owner and not ns.IsOnline(owner) then
+        -- the owner is offline: no point asking now, the heartbeat will bring it later
+        wanted[key] = nil
+        return
+    end
+    local missing = MissingParts(key, w.ts)
+    if not missing then
+        local seen = seenQ[key]
+        if seen and GetTime() - seen < 20 then
+            -- someone else just asked for the whole list; the owner is already sending it to everyone
+            w.asked = seen
+            return
+        end
+        seenQ[key] = GetTime()
+    end
+    w.tries = w.tries + 1
+    w.asked = GetTime()
+    if missing then
+        QueueCtrl(("Q^%s^%d^%s"):format(key, w.ts, missing))
+        ns.Log("Asking for %s parts %s (try %d)", key, missing, w.tries)
+    else
+        QueueCtrl("Q^" .. key)
+        ns.Log("Asking for %s (try %d)", key, w.tries)
+    end
+end
+
+local function RequestProf(char, prof, ts)
+    local key = char .. "^" .. prof
+    local w = wanted[key]
+    if w and w.ts >= ts and w.asked and GetTime() - w.asked < REQUEST_TIMEOUT then return end
+    if not w or w.ts < ts then
+        wanted[key] = { ts = ts, tries = 0 }
+    end
+    -- Small random delay so that if several people need it, only one asks.
+    Debounce("req:" .. key, 1 + math.random() * 3, function() AskNow(key) end)
+end
+
+-- Ask again for transfers that never finished (a lost message, the sender logging off...).
+local function CheckRequests()
+    local now = GetTime()
+    for key, w in pairs(wanted) do
+        if w.asked and now - w.asked > REQUEST_TIMEOUT then
+            local flowing = false
+            for ikey, buf in pairs(incoming) do
+                if ikey:sub(1, #key + 1) == key .. "^" and now - buf.last < 15 then flowing = true end
+            end
+            if not flowing then
+                if w.tries >= REQUEST_TRIES then
+                    ns.Log("Gave up on %s for now after %d tries", key, w.tries)
+                    wanted[key] = nil
+                else
+                    AskNow(key)
+                end
+            end
+        end
+    end
+    for k, b in pairs(incoming) do
+        if now - b.last > 600 then incoming[k] = nil end
+    end
+end
+
+local function NotePeer(name, version)
+    local p = ns.peers[name]
+    local isNew = not p or GetTime() - p.seen > 900
+    if not p then
+        p = {}
+        ns.peers[name] = p
+    end
+    p.seen = GetTime()
+    if version then p.version = version end
+    p.version = p.version or "1.1"
+    if isNew then
+        ns.Log("Heard %s (Soggy Anvil %s)", name, p.version)
+        RefreshUISoon()
+    end
 end
 
 local handlers = {}
 
-handlers.R = function()
+handlers.H = function(sender, version)
+    NotePeer(sender, version)
+end
+
+handlers.R = function(sender)
     if GetTime() - lastRollReply < 20 then return end
     lastRollReply = GetTime()
-    C_Timer.After(1 + math.random() * 5, AnnounceAll)
+    C_Timer.After(1 + math.random() * 4, AnnounceAll)
 end
 
 handlers.V = function(sender, char, prof, ts, skill, max)
     ts, skill, max = tonumber(ts), tonumber(skill), tonumber(max)
-    if not char or not prof or not ts or DB.mine[char] then return end
+    if not char or char == "" or not prof or prof == "" or not ts or DB.mine[char] then return end
     local c = ns.GetChar(char, true)
-    c.guild, c.owner = ns.guild, sender
+    c.guild = ns.guild or CurrentGuild() or c.guild
+    c.owner = sender
     local p = c.profs[prof]
     if p and p.ts and p.ts >= ts then
-        if p.ts == ts and (p.skill ~= skill or p.max ~= max) then
+        if p.ts == ts and skill and max and (p.skill ~= skill or p.max ~= max) then
             p.skill, p.max = skill, max
             RefreshUISoon()
         end
         return
     end
-    RequestProf(char, prof)
+    RequestProf(char, prof, ts)
 end
 
-handlers.Q = function(sender, char, prof)
+handlers.Q = function(sender, char, prof, ts, partList)
     if not char or not prof then return end
-    seenQ[char .. "^" .. prof] = GetTime()
-    if DB.mine[char] then SendProf(char, prof) end
+    local key = char .. "^" .. prof
+    if not DB.mine[char] then
+        if not partList then seenQ[key] = GetTime() end
+        return
+    end
+    local p = DB.chars[char] and DB.chars[char].profs[prof]
+    if not p then return end
+    ts = tonumber(ts)
+    if ts and partList and partList ~= "" and ts == p.ts then
+        local parts = {}
+        for n in partList:gmatch("%d+") do parts[tonumber(n)] = true end
+        SendProf(char, prof, parts)
+    else
+        SendProf(char, prof)
+    end
+end
+
+local annAsked = {}
+
+handlers.A = function(sender, char)
+    if not char or char == "" then return end
+    if DB.mine[char] then
+        local c = DB.chars[char]
+        if c then for prof in pairs(c.profs) do Announce(char, prof) end end
+    else
+        -- someone else already asked; their answer reaches us too
+        local a = annAsked[char]
+        if a then a.at = GetTime() else annAsked[char] = { at = GetTime(), list = "" } end
+    end
 end
 
 handlers.L = function(sender, char, list)
-    if not char or DB.mine[char] then return end
+    if not char or DB.mine[char] or not list or list == "" then return end
     local c = DB.chars[char]
-    if not c then return end
+    local profs = c and c.profs or {}
     local have = {}
-    for prof in (list or ""):gmatch("[^,]+") do have[prof] = true end
+    for prof in list:gmatch("[^,]+") do have[#have + 1] = prof end
+    -- Does the list name a profession we have nothing for (and aren't already fetching)?
+    local missing = false
+    for _, h in ipairs(have) do
+        local known = false
+        for prof in pairs(profs) do if SameProf(prof, h) then known = true; break end end
+        if not known then
+            for key in pairs(wanted) do
+                local wc, wp = key:match("^([^%^]+)%^(.+)$")
+                if wc == char and SameProf(wp, h) then known = true; break end
+            end
+        end
+        if not known then missing = true; break end
+    end
+    if missing then
+        local a = annAsked[char]
+        local now = GetTime()
+        -- Ask once; ask again only if their list changed or a good while has passed.
+        if not a or (a.list ~= list and now - a.at > 30) or now - a.at > 1800 then
+            annAsked[char] = { at = now, list = list }
+            Debounce("ann:" .. char, 2 + math.random() * 4, function()
+                local b = annAsked[char]
+                if b and b.at > now then return end -- someone else asked meanwhile
+                ns.Log("%s lists professions we don't have - asking them to announce", char)
+                QueueCtrl("A^" .. char)
+            end)
+        end
+    end
+    if not c then return end
     local changed = false
     for prof in pairs(c.profs) do
-        if not have[prof] then c.profs[prof] = nil; changed = true end
+        local keep = false
+        for _, h in ipairs(have) do
+            if SameProf(prof, h) then keep = true; break end
+        end
+        if not keep then
+            c.profs[prof] = nil
+            changed = true
+            ns.Log("%s no longer has %s - removed", char, prof)
+        end
     end
     if changed then RefreshUISoon() end
 end
 
 handlers.D = function(sender, char, prof, ts, skill, max, idx, total, data)
     ts, skill, max, idx, total = tonumber(ts), tonumber(skill), tonumber(max), tonumber(idx), tonumber(total)
-    if not char or not prof or not ts or not idx or not total or DB.mine[char] then return end
+    if not char or char == "" or not prof or prof == "" or not ts or not idx or not total then return end
+    if DB.mine[char] or idx < 1 or total < 1 or idx > total or total > 200 then return end
     local c = ns.GetChar(char, true)
     local p = c.profs[prof]
     if p and p.ts and p.ts >= ts then return end
@@ -584,6 +937,8 @@ handlers.D = function(sender, char, prof, ts, skill, max, idx, total, data)
         buf = { parts = {}, n = 0, t = GetTime() }
         incoming[key] = buf
     end
+    buf.last = GetTime()
+    buf.total = total
     if buf.parts[idx] == nil then
         buf.parts[idx] = data or ""
         buf.n = buf.n + 1
@@ -598,31 +953,45 @@ handlers.D = function(sender, char, prof, ts, skill, max, idx, total, data)
             if v then recipes[#recipes + 1] = v end
         end
     end
-    c.guild, c.owner, c.updated = ns.guild, sender, GetServerTime()
+    c.guild = ns.guild or CurrentGuild() or c.guild
+    c.owner, c.updated = sender, GetServerTime()
     c.profs[prof] = { ts = ts, skill = skill, max = max, recipes = recipes }
-    ns.Print(("Got %s's %s recipes (%d)."):format(char, prof, #recipes))
+    local w = wanted[char .. "^" .. prof]
+    if w and w.ts <= ts then wanted[char .. "^" .. prof] = nil end
+    ns.Log("Received %s/%s: %d recipes from %s", char, prof, #recipes, sender)
+    NoteArrived(char, prof, #recipes)
     RefreshUISoon()
 end
 
 local function OnAddonMessage(prefix, msg, channel, sender)
-    if prefix ~= PREFIX or channel ~= "GUILD" or not msg then return end
-    sender = NormalizeName(sender)
-    if sender == myKey then return end
-    local fields = { strsplit("^", msg) }
-    if fields[1] == "D" then
-        ns.Debug(("<- %s: recipes for %s %s (part %s of %s)"):format(sender, tostring(fields[2]), tostring(fields[3]), tostring(fields[7]), tostring(fields[8])))
-    else
-        ns.Debug(("<- %s: %s"):format(sender, msg:sub(1, 80)))
+    if AnySecret(prefix, msg, channel, sender) then
+        ns.stats.secret = ns.stats.secret + 1
+        return
     end
-    local h = handlers[fields[1]]
-    if h then h(sender, unpack(fields, 2)) end
-end
-
--- Forget half-received transfers after 2 minutes.
-local function CleanIncoming()
-    local now = GetTime()
-    for k, b in pairs(incoming) do
-        if now - b.t > 120 then incoming[k] = nil end
+    if prefix ~= PREFIX or channel ~= "GUILD" or type(msg) ~= "string" then return end
+    sender = NormalizeName(sender)
+    if not sender then return end
+    if sender == myKey then
+        -- The game hands our own guild messages back to us: proof the channel works.
+        if not ns.lastEcho then ns.Log("Guild addon channel works (heard my own message)") end
+        ns.lastEcho = GetTime()
+        ns.stats.echo = ns.stats.echo + 1
+        return
+    end
+    if not DB then return end
+    ns.stats.received = ns.stats.received + 1
+    local fields = { strsplit("^", msg) }
+    local kind = fields[1]
+    if kind ~= "H" then NotePeer(sender) end
+    if kind == "D" then
+        ns.Log("<- %s: %s", sender, Describe(msg))
+    else
+        ns.Log("<- %s: %s", sender, msg:sub(1, 80))
+    end
+    local h = handlers[kind]
+    if h then
+        local ok, err = pcall(h, sender, unpack(fields, 2))
+        if not ok then ns.Log("ERROR handling %s from %s: %s", tostring(kind), sender, tostring(err)) end
     end
 end
 
@@ -631,17 +1000,34 @@ end
 ---------------------------------------------------------------------------
 local Startup
 local started = false
+local nextBeat = math.huge
+
+local function Heartbeat()
+    if not started or not IsInGuild() or GetTime() < nextBeat then return end
+    nextBeat = GetTime() + HEARTBEAT_SECONDS + math.random() * 120
+    ns.Log("Heartbeat")
+    AnnounceAll()
+end
+local rosterLogged = false
+
 local function RebuildRoster()
     wipe(ns.roster)
     ns.rosterHasOffline = false
-    ns.guild = IsInGuild() and GetGuildInfo("player") or nil
+    ns.guild = CurrentGuild()
     local n = GetNumGuildMembers() or 0
+    local sample = {}
     for i = 1, n do
         local name, _, _, _, _, _, _, _, online, _, class = GetGuildRosterInfo(i)
-        if name then
-            ns.roster[NormalizeName(name)] = { online = online and true or false, class = class }
+        local key = not IsSecret(name) and NormalizeName(name)
+        if key then
+            ns.roster[key] = { online = online and true or false, class = class }
             if not online then ns.rosterHasOffline = true end
+            if #sample < 3 then sample[#sample + 1] = tostring(name) .. "=" .. key end
         end
+    end
+    if not rosterLogged and n > 0 then
+        rosterLogged = true
+        ns.Log("Roster: %d members, offline listed: %s, e.g. %s", n, tostring(ns.rosterHasOffline), concat(sample, ", "))
     end
     if ns.guild and not started and myKey then Startup() end
     RefreshUISoon()
@@ -651,25 +1037,87 @@ end
 -- Startup & events
 ---------------------------------------------------------------------------
 function ns.Sync()
-    if not IsInGuild() then
+    ns.guild = CurrentGuild()
+    if not ns.guild then
         ns.Print("You're not in a guild.")
         return
     end
-    ns.guild = GetGuildInfo("player")
+    lastRollReply = GetTime() -- our own roll call answers itself
     QueueCtrl("R")
     AnnounceAll()
+    ns.Log("Sync: roll call sent")
 end
 
 function Startup()
-    ns.guild = IsInGuild() and GetGuildInfo("player") or nil
-    if not ns.guild then return end
+    ns.guild = CurrentGuild()
+    if not ns.guild then
+        ns.Log("Startup: guild not known yet, waiting for the roster")
+        return
+    end
     started = true
     local c = ns.GetChar(myKey, true)
     c.guild = ns.guild
     c.class = select(2, UnitClass("player"))
     PruneMyProfs()
+    ns.Log("Startup: %s in <%s>", myKey, ns.guild)
     ns.RequestRoster()
     ns.Sync()
+    nextBeat = GetTime() + HEARTBEAT_SECONDS + math.random() * 120
+    -- If nobody answered (a lost message, or nobody else online yet), ask once more.
+    C_Timer.After(45 + math.random() * 15, function()
+        if #ns.ActivePeers() == 0 and IsInGuild() then
+            ns.Log("No answer yet - roll call again")
+            QueueCtrl("R")
+        end
+    end)
+end
+
+local function OnLogin()
+    SoggyAnvilDB = SoggyAnvilDB or {}
+    DB = SoggyAnvilDB
+    DB.chars = DB.chars or {}
+    DB.mine = DB.mine or {}
+    DB.log = DB.log or {}
+    for _, line in ipairs(earlyLog) do DB.log[#DB.log + 1] = line end
+    wipe(earlyLog)
+
+    myKey = NormalizeName(UnitName("player")) or "Unknown"
+    -- older saves used "Name-Server" keys (or "Name-" on Forever): fold them into plain names
+    for _, tbl in ipairs({ DB.chars, DB.mine }) do
+        local old = {}
+        for key in pairs(tbl) do
+            if NormalizeName(key) ~= key then old[#old + 1] = key end
+        end
+        for _, key in ipairs(old) do
+            local short = NormalizeName(key)
+            if short and tbl[short] == nil then tbl[short] = tbl[key] end
+            tbl[key] = nil
+        end
+    end
+    DB.mine[myKey] = true
+
+    local build, _, _, iface = "?", nil, nil, "?"
+    if GetBuildInfo then build, _, _, iface = GetBuildInfo() end
+    ns.Log("=== Login: Soggy Anvil %s, %s, client %s (%s), realm '%s'", VERSION, myKey, tostring(build), tostring(iface),
+        tostring(GetRealmName and GetRealmName() or ""))
+
+    local ok, res = pcall(RegisterPrefix, PREFIX)
+    ns.Log("Registered prefix %s: %s", PREFIX, ok and tostring(res) or ("error " .. tostring(res)))
+
+    if ns.CreateMinimapButton then ns.CreateMinimapButton() end
+    C_Timer.NewTicker(0.25, ProcessQueue)
+    C_Timer.NewTicker(10, CheckRequests)
+    C_Timer.NewTicker(30, Heartbeat)
+    C_Timer.After(8, function()
+        if not started then Startup() end
+    end)
+    -- Tell the player once if nothing works after a while.
+    C_Timer.After(90, function()
+        if IsInGuild() and not ns.lastEcho and #ns.ActivePeers() == 0 and ns.stats.sent > 0 then
+            ns.Log("Warning: no guild addon messages heard after 90s (sent %d, failed %d, last error %s)",
+                ns.stats.sent, ns.stats.failed, tostring(ns.lastSendError))
+        end
+    end)
 end
 
 local f = CreateFrame("Frame")
@@ -677,32 +1125,11 @@ local function SafeRegister(ev) pcall(f.RegisterEvent, f, ev) end
 
 f:SetScript("OnEvent", function(_, event, ...)
     if event == "PLAYER_LOGIN" then
-        SoggyAnvilDB = SoggyAnvilDB or {}
-        DB = SoggyAnvilDB
-        DB.chars = DB.chars or {}
-        DB.mine = DB.mine or {}
-        myRealm = ""
-        myKey = NormalizeName(UnitName("player"))
-        -- older saves used "Name-Server" keys (or "Name-" on Forever): fold them into plain names
-        for _, tbl in ipairs({ DB.chars, DB.mine }) do
-            local old = {}
-            for key in pairs(tbl) do
-                if NormalizeName(key) ~= key then old[#old + 1] = key end
-            end
-            for _, key in ipairs(old) do
-                local short = NormalizeName(key)
-                if tbl[short] == nil then tbl[short] = tbl[key] end
-                tbl[key] = nil
-            end
-        end
-        DB.mine[myKey] = true
-        RegisterPrefix(PREFIX)
-        if ns.CreateMinimapButton then ns.CreateMinimapButton() end
-        C_Timer.NewTicker(1, ProcessQueue)
-        C_Timer.NewTicker(60, CleanIncoming)
-        C_Timer.After(10, Startup)
+        OnLogin()
     elseif event == "CHAT_MSG_ADDON" then
         OnAddonMessage(...)
+    elseif not DB then
+        return
     elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE"
         or event == "TRADE_SKILL_LIST_UPDATE" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" then
         Debounce("scan", 1, Scan)
@@ -713,8 +1140,11 @@ f:SetScript("OnEvent", function(_, event, ...)
     elseif event == "PLAYER_GUILD_UPDATE" then
         Debounce("guild", 3, function()
             local old = ns.guild
-            ns.guild = IsInGuild() and GetGuildInfo("player") or nil
-            if ns.guild and ns.guild ~= old then Startup() end
+            ns.guild = CurrentGuild()
+            if ns.guild and ns.guild ~= old then
+                ns.Log("Guild changed to <%s>", ns.guild)
+                Startup()
+            end
         end)
     end
 end)
@@ -728,48 +1158,88 @@ for _, ev in ipairs({
 ---------------------------------------------------------------------------
 -- Slash commands
 ---------------------------------------------------------------------------
+local function Ago(t)
+    if not t then return "never" end
+    local s = floor(GetTime() - t)
+    if s < 60 then return s .. "s ago" end
+    return floor(s / 60) .. "m ago"
+end
+
+local function PrintStatus()
+    local state, why = ns.LinkState()
+    local stateText = ({
+        ok = "|cff5fd35fworking|r",
+        waiting = "|cffffc75cwaiting for guildmates|r",
+        paused = "|cffffc75cpaused|r (" .. tostring(why) .. ")",
+        failing = "|cffff5555messages are being refused|r (" .. tostring(why) .. ")",
+    })[state]
+    ns.Print(("Version %s - you are %s in <%s>"):format(VERSION, tostring(myKey), tostring(ns.guild)))
+    ns.Print(("Guild link: %s. Sent %d, failed %d, received %d, own echo %s, waiting to send %d")
+        :format(stateText, ns.stats.sent, ns.stats.failed, ns.stats.received, Ago(ns.lastEcho), ns.QueueLength()))
+    local peers = ns.ActivePeers()
+    if #peers == 0 then
+        ns.Print("Guildmates with the addon heard: none yet")
+    else
+        local parts = {}
+        for _, name in ipairs(peers) do parts[#parts + 1] = name .. " (" .. ns.peers[name].version .. ")" end
+        ns.Print("Guildmates with the addon heard: " .. concat(parts, ", "))
+    end
+    local n = 0
+    for _, v in ipairs(ns.VisibleChars()) do
+        for prof, p in pairs(v.c.profs) do
+            n = n + 1
+            ns.Print(("  %s - %s: %d recipes"):format(v.key, prof, #(p.recipes or {})))
+        end
+    end
+    if n == 0 then ns.Print("  No recipes saved yet. Open a profession window.") end
+end
+
 SLASH_SOGGYANVIL1 = "/anvil"
 SLASH_SOGGYANVIL2 = "/soggy"
 SLASH_SOGGYANVIL3 = "/gp"
 SlashCmdList.SOGGYANVIL = function(msg)
-    msg = (msg or ""):lower():match("^%s*(.-)%s*$")
-    if msg == "" then
+    msg = (msg or ""):match("^%s*(.-)%s*$")
+    local cmd, rest = msg:match("^(%S*)%s*(.-)$")
+    cmd = (cmd or ""):lower()
+    if not DB then return end
+    if cmd == "" then
         ns.ToggleUI()
-    elseif msg == "sync" then
+    elseif cmd == "sync" then
         ns.Sync()
         ns.Print("Asking guild for updates...")
-    elseif msg == "clear" then
+    elseif cmd == "clear" then
         for key in pairs(DB.chars) do
             if not DB.mine[key] then DB.chars[key] = nil end
         end
+        wipe(wanted)
         ns.Print("Cleared all guildmates' data. Type /anvil sync to fetch it again.")
         RefreshUISoon()
-    elseif msg == "debug" then
+    elseif cmd == "debug" then
         ns.debug = not ns.debug
-        ns.Print("Debug mode " .. (ns.debug and "ON - sync messages and scans will show in chat." or "off."))
+        ns.Print("Debug mode " .. (ns.debug and "ON - sync messages and scans show in chat." or "off."))
         if ns.debug then ns.Scan() end
-    elseif msg == "status" then
-        ns.Print("Version 1.1 - you are '" .. tostring(myKey) .. "', guild: " .. tostring(ns.guild) .. ", messages waiting to send: " .. ns.QueueLength())
-        local n = 0
-        for _, v in ipairs(ns.VisibleChars()) do
-            n = n + 1
-            for prof, p in pairs(v.c.profs) do
-                ns.Print(("  %s - %s: %d recipes"):format(v.key, prof, #(p.recipes or {})))
-            end
+    elseif cmd == "status" or cmd == "who" then
+        PrintStatus()
+    elseif cmd == "log" then
+        local count = tonumber(rest) or 15
+        local log = DB.log or {}
+        ns.Print(("Last %d log lines (all of it is saved in SoggyAnvil.lua after /reload):"):format(math.min(count, #log)))
+        for i = math.max(1, #log - count + 1), #log do
+            DEFAULT_CHAT_FRAME:AddMessage("|cff888888" .. log[i] .. "|r")
         end
-        if n == 0 then ns.Print("  No recipes saved yet. Open a profession window.") end
-    elseif msg == "minimap" then
+    elseif cmd == "minimap" then
         ns.ToggleMinimapButton()
-    elseif msg:match("^search ") then
-        ns.ShowUI(msg:match("^search (.+)"))
+    elseif cmd == "search" then
+        ns.ShowUI(rest)
     else
         ns.Print("Commands:")
         ns.Print("  /anvil - open the window")
         ns.Print("  /anvil search <text> - open the window and search")
         ns.Print("  /anvil sync - ask the guild for fresh data")
+        ns.Print("  /anvil status - is syncing working, and who has the addon")
+        ns.Print("  /anvil log [n] - show the last sync events")
+        ns.Print("  /anvil debug - show sync events in chat as they happen")
         ns.Print("  /anvil clear - forget all guildmates' data (keeps yours)")
         ns.Print("  /anvil minimap - show/hide the minimap button")
-        ns.Print("  /anvil status - show what's saved and syncing")
-        ns.Print("  /anvil debug - show sync messages in chat (for troubleshooting)")
     end
 end

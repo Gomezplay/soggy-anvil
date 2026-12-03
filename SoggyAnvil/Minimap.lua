@@ -4,6 +4,7 @@ local ADDON, ns = ...
 -- Left-click: open/close the window. Right-click: sync with guild.
 
 local button
+local atan2 = math.atan2 or math.atan -- (math.atan2 in WoW; newer Lua only has math.atan)
 
 local function Settings()
     local db = ns.DB()
@@ -23,7 +24,7 @@ local function OnDragUpdate()
     local px, py = GetCursorPosition()
     local scale = Minimap:GetEffectiveScale()
     px, py = px / scale, py / scale
-    Settings().angle = math.deg(math.atan2(py - my, px - mx)) % 360
+    Settings().angle = math.deg(atan2(py - my, px - mx)) % 360
     UpdatePosition()
 end
 
