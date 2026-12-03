@@ -8,5 +8,6 @@
 
 Core.lua
 Orders.lua
+Guild.lua
 UI.lua
 Minimap.lua

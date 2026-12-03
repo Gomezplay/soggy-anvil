@@ -31,7 +31,7 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local VERSION = "1.8.0"
+local VERSION = "1.7.1"
 ns.VERSION = VERSION
 
 local PREFIX = "SoggyAnvil2"
