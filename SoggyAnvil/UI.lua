@@ -139,6 +139,23 @@ local updatingSlider = false
 local resetScroll = false -- set by ResetScroll(): the next refresh starts at the top
 local lastQuery = ""
 local orderDialog
+local orderFilter         -- Orders view: nil = all sections, or one section key ("queue", "mine", ...)
+local SECTION_ICONS = {
+    action = "Interface\\Icons\\INV_Misc_Bell_01", queue = "Interface\\Icons\\Trade_BlackSmithing",
+    mine = "Interface\\Icons\\INV_Letter_15", guild = "Interface\\Icons\\INV_Misc_Note_02",
+    others = "Interface\\Icons\\INV_Misc_GroupNeedMore", history = "Interface\\Icons\\INV_Misc_Book_08",
+}
+local STEPS = { open = 1, accepted = 2, crafted = 3, sent = 4, done = 4 }
+
+-- "just now", "5m ago", "3h ago", "2d ago"
+local function Ago(t)
+    if not t or t == 0 then return "" end
+    local d = math.max(0, ((ns.GetServerTime and ns.GetServerTime()) or time()) - t)
+    if d < 60 then return "just now" end
+    if d < 3600 then return math.floor(d / 60) .. "m ago" end
+    if d < 86400 then return math.floor(d / 3600) .. "h ago" end
+    return math.floor(d / 86400) .. "d ago"
+end
 local function ResetScroll() offset = 0; resetScroll = true end
 
 local ORDER_STATUS = {
@@ -297,10 +314,17 @@ local function BuildMemberEntries(q)
 end
 
 local function BuildOrderEntries(q)
-    for _, o in ipairs(ns.OrderList and ns.OrderList() or {}) do
-        if not profFilter or profFilter == o.prof then
-            if Matches(q, ns.OrderItemName(o), o.prof, ns.OrderName(o.from), ns.OrderName(o.by), ns.OrderName(o.to)) then
-                entries[#entries + 1] = { o = o }
+    for _, sec in ipairs(ns.OrderSections and ns.OrderSections() or {}) do
+        if not orderFilter or orderFilter == sec.key then
+            local shown = {}
+            for _, o in ipairs(sec.orders) do
+                if Matches(q, ns.OrderItemName(o), o.prof, ns.OrderName(o.from), ns.OrderName(o.by), ns.OrderName(o.to), o.note) then
+                    shown[#shown + 1] = { o = o, section = sec.key, canDo = sec.canDo[o] == 1 }
+                end
+            end
+            if #shown > 0 then
+                entries[#entries + 1] = { header = sec.title, key = sec.key, count = #shown }
+                for _, e in ipairs(shown) do entries[#entries + 1] = e end
             end
         end
     end
@@ -309,6 +333,7 @@ end
 -- Identity of a row, so a refresh can keep the same row at the top of the list.
 local function EntryId(e)
     if not e then return nil end
+    if e.header then return "h:" .. e.key end
     if e.o then return "o:" .. e.o.id end
     if e.crafters then return "r:" .. e.prof .. "" .. tostring(e.name) end
     return "m:" .. tostring(e.key)
@@ -347,19 +372,54 @@ local function UpdateRows()
             row.stripe:SetShown((i + offset) % 2 == 0)
             row.act1:Hide(); row.act2:Hide()
             row.right:SetPoint("RIGHT", -10, 0)
-            if entriesMode == "orders" then
+            row.icon:Show(); row.isHeader = nil
+            for _, pip in ipairs(row.pips) do pip:Hide() end
+            row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 0)
+            if e.header then
+                -- a section title inside the list
+                row.isHeader = true
+                row.stripe:Hide()
+                row.icon:Hide()
+                row.name:SetText(("|cffffc75c%s|r  |c%s(%d)|r"):format(e.header:upper(), MUTED_HEX, e.count))
+                row.sub:SetText("")
+                row.right:SetText("")
+            elseif entriesMode == "orders" then
                 local o = e.o
                 local id = type(o.recipe) == "number" and o.recipe or nil
                 row.icon.icon:SetTexture((id and ns.RecipeIcon(id)) or ProfIcon(o.prof))
                 row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-                row.name:SetText(("|cffffc75c%dx|r %s"):format(o.qty or 1, ns.OrderItemName(o)))
+                local pos = (e.section == "queue") and ns.QueuePosition(o)
+                local prefix = pos and ("|cffffc75c#%d|r  "):format(pos) or ""
+                row.name:SetText(("%s|cffffc75c%dx|r %s"):format(prefix, o.qty or 1, ns.OrderItemName(o)))
+                -- status word + a 4-step progress bar under it (ordered, accepted, crafted, mailed)
                 local st = ORDER_STATUS[o.status] or { o.status, MUTED_HEX }
                 row.sub:SetText("|c" .. st[2] .. st[1] .. "|r")
+                row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 4)
+                local step = STEPS[o.status]
+                for k, pip in ipairs(row.pips) do
+                    if step then
+                        if k <= step then pip:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.9)
+                        else pip:SetColorTexture(1, 1, 1, 0.12) end
+                        pip:Show()
+                    end
+                end
                 local me = ns.MyKey()
-                local from = ns.SameChar(o.from, me) and "You" or ColoredName(o.from)
-                local to = (o.by ~= "" and o.by) or o.to
-                local toText = to == "" and ("|c" .. MUTED_HEX .. "anyone|r") or (ns.SameChar(to, me) and "you" or ColoredName(to))
-                row.right:SetText(from .. " |c" .. MUTED_HEX .. "->|r " .. toText)
+                local parts = {}
+                if e.section == "queue" then
+                    parts[1] = "for " .. ColoredName(o.from)
+                elseif e.section == "mine" or (e.section == "action" and ns.SameChar(o.from, me)) then
+                    local qpos, qlen = ns.QueuePosition(o)
+                    local who = (o.by ~= "" and o.by) or o.to
+                    parts[1] = who == "" and ("|c" .. MUTED_HEX .. "anyone|r") or ColoredName(who)
+                    if qpos then parts[#parts + 1] = ("|cffffc75c#%d|r of %d in queue"):format(qpos, qlen) end
+                else
+                    local who = (o.by ~= "" and o.by) or o.to
+                    parts[1] = ColoredName(o.from) .. " |c" .. MUTED_HEX .. "->|r " ..
+                        (who == "" and ("|c" .. MUTED_HEX .. "anyone|r") or (ns.SameChar(who, me) and "you" or ColoredName(who)))
+                    if e.canDo then parts[#parts + 1] = "|cff5fd35fyou can craft it|r" end
+                end
+                parts[#parts + 1] = "|c" .. MUTED_HEX .. Ago(o.placed) .. "|r"
+                row.right:SetText(table.concat(parts, "  |c" .. MUTED_HEX .. "-|r  "))
                 local acts = ns.OrderActions(o)
                 local last
                 for k, btn in ipairs({ row.act1, row.act2 }) do
@@ -429,7 +489,9 @@ local function UpdateRows()
     -- empty state
     if #entries == 0 then
         local anyData = #ns.VisibleChars() > 0
-        if entriesMode == "orders" then
+        if entriesMode == "orders" and orderFilter then
+            emptyText:SetText("Nothing here right now.\n\nClick \"All orders\" on the left to see everything.")
+        elseif entriesMode == "orders" then
             emptyText:SetText("No craft orders yet.\n\nRight-click any recipe to order it from a guildmate.\nOrders for you show up here, with Accept / Crafted buttons.")
         elseif not IsInGuild() then
             emptyText:SetText("You're not in a guild yet.\n\nJoin one to share recipes with guildmates.")
@@ -447,6 +509,7 @@ end
 
 
 local function RowOnEnter(self)
+    if self.isHeader then return end
     self.hover:Show()
     self.accent:Show()
     local e = self.entry
@@ -484,6 +547,16 @@ local function RowOnEnter(self)
             local p = db.chars[key] and db.chars[key].profs[e.prof]
             GameTooltip:AddDoubleLine("  " .. ColoredName(key), p and ((p.skill or 0) .. "/" .. (p.max or 0)) or "", 1, 1, 1, 0.7, 0.7, 0.7)
         end
+        local mats = e.id and ns.RecipeMaterials and ns.RecipeMaterials(e.id, 1)
+        if mats and #mats > 0 then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Materials (you have / needed):", C.gold[1], C.gold[2], C.gold[3])
+            for _, m in ipairs(mats) do
+                local enough = m.have >= m.need
+                GameTooltip:AddDoubleLine("  " .. m.name, ("%d / %d"):format(m.have, m.need),
+                    1, 1, 1, enough and 0.37 or 0.7, enough and 0.83 or 0.7, enough and 0.37 or 0.7)
+            end
+        end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Click: whisper an online crafter", 0.6, 0.6, 0.6)
         GameTooltip:AddLine("Right-click: order it", 0.6, 0.6, 0.6)
@@ -520,7 +593,7 @@ end
 
 local function RowOnClick(self, button)
     local e = self.entry
-    if not e or self.entryMode ~= mode then return end
+    if not e or e.header or self.entryMode ~= mode then return end
     if mode == "orders" then
         local o = e.o
         local me = ns.MyKey()
@@ -640,12 +713,27 @@ local function UpdateSidebar()
     local waiting = ns.OrdersWaiting and ns.OrdersWaiting() or 0
     navButtons.orders.count:SetText(waiting > 0 and ("|cffff7f3f" .. waiting .. "|r") or "")
 
-    local list, counts = ProfessionCounts()
-    if profFilter and not counts[profFilter] then profFilter = nil end
-
-    local items = { { prof = nil, label = "All professions", icon = "Interface\\Icons\\INV_Misc_Note_01" } }
-    for _, prof in ipairs(list) do
-        items[#items + 1] = { prof = prof, label = prof, icon = ProfIcon(prof), count = counts[prof] }
+    local items
+    if mode == "orders" then
+        profLabel:SetText("ORDERS")
+        local total = 0
+        items = {}
+        for _, sec in ipairs(ns.OrderSections and ns.OrderSections() or {}) do
+            local n = #sec.orders
+            total = total + n
+            local count = n > 0 and tostring(n) or ""
+            if sec.key == "action" and n > 0 then count = "|cffff7f3f" .. n .. "|r" end
+            items[#items + 1] = { section = sec.key, label = sec.title, icon = SECTION_ICONS[sec.key], count = count }
+        end
+        table.insert(items, 1, { section = nil, label = "All orders", icon = "Interface\\Icons\\INV_Misc_Note_01", count = total > 0 and tostring(total) or "" })
+    else
+        profLabel:SetText("PROFESSIONS")
+        local list, counts = ProfessionCounts()
+        if profFilter and not counts[profFilter] then profFilter = nil end
+        items = { { prof = nil, label = "All professions", icon = "Interface\\Icons\\INV_Misc_Note_01" } }
+        for _, prof in ipairs(list) do
+            items[#items + 1] = { prof = prof, label = prof, icon = ProfIcon(prof), count = counts[prof] }
+        end
     end
 
     local maxButtons = 10
@@ -657,17 +745,17 @@ local function UpdateSidebar()
                 b = NavButton(sidebar, DEFAULT_ICON, "")
                 b:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", -2, -6 - (i - 1) * 28)
                 b:SetScript("OnClick", function(self)
-                    profFilter = self.prof
+                    if mode == "orders" then orderFilter = self.section else profFilter = self.prof end
                     ResetScroll()
                     ns.RefreshUI()
                 end)
                 profButtons[i] = b
             end
-            b.prof = item.prof
+            b.prof, b.section = item.prof, item.section
             b.icon:SetTexture(item.icon)
             b.label:SetText(item.label)
             b.count:SetText(item.count and tostring(item.count) or "")
-            b:SetSelected(profFilter == item.prof)
+            if mode == "orders" then b:SetSelected(orderFilter == item.section) else b:SetSelected(profFilter == item.prof) end
             b:Show()
         elseif b then
             b:Hide()
@@ -914,6 +1002,16 @@ local function CreateUI()
         row.right:SetPoint("LEFT", row.sub, "RIGHT", 8, 0)
         row.right:SetPoint("RIGHT", -10, 0)
 
+        -- order progress: 4 small bars under the status word (Orders view only)
+        row.pips = {}
+        for k = 1, 4 do
+            local pip = row:CreateTexture(nil, "ARTWORK")
+            pip:SetSize(14, 3)
+            pip:SetPoint("TOPLEFT", row.sub, "BOTTOMLEFT", (k - 1) * 17, -3)
+            pip:Hide()
+            row.pips[k] = pip
+        end
+
         -- order buttons (Accept / Crafted / ...), only in the Orders view
         for _, k in ipairs({ "act1", "act2" }) do
             local b = FlatButton(row, 66, 20, "")
@@ -1028,7 +1126,9 @@ function ns.RefreshUI()
     end
     if mode == "orders" then
         BuildOrderEntries(q)
-        countText:SetText(("%d orders"):format(#entries))
+        local n = 0
+        for _, e in ipairs(entries) do if e.o then n = n + 1 end end
+        countText:SetText(("%d orders"):format(n))
     elseif mode == "recipes" then
         BuildRecipeEntries(q)
         countText:SetText(("%d recipes"):format(#entries))
@@ -1047,12 +1147,12 @@ function ns.RefreshUI()
     UpdateRows()
 end
 
-function ns.ShowOrders()
+function ns.ShowOrders(section)
     if not frame then CreateUI() end
     frame:Show()
     mode = "orders"
     memberFilter = nil
-    profFilter = nil
+    orderFilter = section
     searchBox:SetText("")
     ResetScroll()
     ns.RefreshUI()
@@ -1213,4 +1313,66 @@ function ns.OpenOrderDialog(e)
     d.UpdateWho()
     d:Show()
     d:Raise()
+end
+
+---------------------------------------------------------------------------
+-- Pop-up alerts: "New craft order for you", "Your order is in the mail"...
+---------------------------------------------------------------------------
+local toast
+local toastQueue = {}
+local toastToken = 0
+
+local function ShowNextToast()
+    local t = table.remove(toastQueue, 1)
+    if not t then return end
+    toastToken = toastToken + 1
+    local my = toastToken
+    toast.title:SetText(t.title)
+    toast.text:SetText(t.text)
+    local id = t.o and type(t.o.recipe) == "number" and t.o.recipe or nil
+    toast.icon.icon:SetTexture((id and ns.RecipeIcon(id)) or ProfIcon(t.o and t.o.prof))
+    toast:Show()
+    C_Timer.After(12, function() if toastToken == my and toast:IsShown() then toast:Hide() end end)
+end
+
+local function BuildToast()
+    local f = CreateFrame("Button", nil, UIParent)
+    f:SetSize(330, 58)
+    f:SetPoint("TOP", UIParent, "TOP", 0, -110)
+    f:SetFrameStrata("DIALOG")
+    Tex(f, "BACKGROUND", C.bg):SetAllPoints()
+    Border(f, C.gold)
+    local bar = Tex(f, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.9 })
+    bar:SetPoint("TOPLEFT"); bar:SetPoint("BOTTOMLEFT"); bar:SetWidth(3)
+    f.icon = IconBox(f, 36)
+    f.icon:SetPoint("LEFT", 12, 0)
+    f.title = Text(f, 13, C.gold)
+    f.title:SetPoint("TOPLEFT", f.icon, "TOPRIGHT", 10, -1)
+    f.title:SetPoint("RIGHT", -60, 0)
+    f.text = Text(f, 11, C.text)
+    f.text:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -4)
+    f.text:SetPoint("RIGHT", -60, 0)
+    f.view = FlatButton(f, 46, 20, "View")
+    f.view.label:SetFont(FONT, 11, "")
+    f.view:SetPoint("RIGHT", -10, -8)
+    local close = CreateFrame("Button", nil, f)
+    close:SetSize(16, 16)
+    close:SetPoint("TOPRIGHT", -6, -4)
+    close.x = Text(close, 12, C.muted, "CENTER")
+    close.x:SetPoint("CENTER")
+    close.x:SetText("x")
+    local function Done() f:Hide() end
+    close:SetScript("OnClick", Done)
+    f.view:SetScript("OnClick", function() f:Hide(); ns.ShowOrders() end)
+    f:SetScript("OnClick", function() f:Hide(); ns.ShowOrders() end)
+    f:SetScript("OnHide", function() C_Timer.After(0.3, function() if not f:IsShown() then ShowNextToast() end end) end)
+    f:Hide()
+    return f
+end
+
+function ns.Toast(title, text, o)
+    toast = toast or BuildToast()
+    if #toastQueue >= 5 then table.remove(toastQueue, 1) end
+    toastQueue[#toastQueue + 1] = { title = title, text = text, o = o }
+    if not toast:IsShown() then ShowNextToast() end
 end

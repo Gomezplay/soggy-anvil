@@ -23,6 +23,9 @@ Share which profession recipes you know with your guild, and look up who can cra
   - At the mailbox, a small panel (under Mastercraft's box, if you use it) lists what to mail. Open the Send Mail tab, click a row:
     the name, subject and the right items are filled in. Press Send and the order is marked as mailed.
   - You're told at each step; click **Got it** when it arrives.
+  - Crafters work through a queue: first ordered, first crafted. Buyers see their place ("#2 of 3 in Zingo's queue").
+  - In the Orders tab the sidebar filters by: waiting on you, your crafting queue, your orders, open guild orders, finished.
+  - Recipe tooltips list the materials, with how many you have.
 
 ## Commands
 - `/anvil` - open/close the window

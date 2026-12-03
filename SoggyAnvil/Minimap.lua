@@ -71,6 +71,10 @@ function ns.CreateMinimapButton()
     button:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
         GameTooltip:SetText("The Soggy Anvil")
+        local waiting = ns.OrdersWaiting and ns.OrdersWaiting() or 0
+        if waiting > 0 then
+            GameTooltip:AddLine(("%d craft order%s waiting on you"):format(waiting, waiting == 1 and "" or "s"), 1, 0.5, 0.25)
+        end
         GameTooltip:AddLine("Left-click: open recipe browser", 1, 1, 1)
         GameTooltip:AddLine("Right-click: sync with guild", 1, 1, 1)
         GameTooltip:AddLine("Drag: move this button", 0.6, 0.6, 0.6)

@@ -13,6 +13,7 @@ local KNOWN = { open = true, accepted = true, crafted = true, sent = true, done 
 local KEEP_CLOSED = 3 * 86400   -- finished orders are kept (and shown) this long
 local KEEP_ACTIVE = 21 * 86400  -- an order nobody touched for this long is dropped
 local MAX_QTY, NOTE_MAX = 200, 60
+local MAX_ACTIVE = 25 -- open orders one person may have at a time
 
 local function Now() return (ns.GetServerTime and ns.GetServerTime()) or time() end
 local function Me() return ns.MyKey and ns.MyKey() end
@@ -79,8 +80,8 @@ ns.MyCrafterFor = MyCrafter
 ---------------------------------------------------------------------------
 local function Encode(o)
     local recipe = type(o.recipe) == "number" and tostring(o.recipe) or ("~" .. Clean(o.recipe, 60))
-    return ("O^%s^%s^%s^%s^%d^%s^%s^%d^%s^%s"):format(o.id, o.from, o.to or "", recipe, o.qty or 1,
-        o.status, o.by or "", o.updated or 0, Clean(o.prof, 30), Clean(o.note, NOTE_MAX))
+    return ("O^%s^%s^%s^%s^%d^%s^%s^%d^%s^%s^%d"):format(o.id, o.from, o.to or "", recipe, o.qty or 1,
+        o.status, o.by or "", o.updated or 0, Clean(o.prof, 30), Clean(o.note, NOTE_MAX), o.placed or o.updated or 0)
 end
 
 local function Send(o)
@@ -120,6 +121,12 @@ function ns.PlaceOrder(recipe, prof, qty, to, note)
     if not me or not IsInGuild() then ns.Print("You need to be in a guild to place orders."); return end
     if recipe == nil then return end
     qty = math.max(1, math.min(MAX_QTY, math.floor(tonumber(qty) or 1)))
+    local active = 0
+    for _, o in pairs(Orders()) do if Same(o.from, me) and ACTIVE[o.status] then active = active + 1 end end
+    if active >= MAX_ACTIVE then
+        ns.Print(("You already have %d open orders - wait for some to finish first."):format(active))
+        return
+    end
     local id
     repeat id = ("%x%04x"):format(Now(), math.random(0, 65535)) until not Orders()[id]
     local o = {
@@ -195,6 +202,9 @@ end
 local function Ping()
     if PlaySound then pcall(PlaySound, (SOUNDKIT and SOUNDKIT.TELL_MESSAGE) or 3081) end
 end
+local function Toast(title, text, o)
+    if ns.Toast then pcall(ns.Toast, title, text, o) end
+end
 
 local function Notify(o, was)
     local me = Me()
@@ -202,11 +212,15 @@ local function Notify(o, was)
     local qty = o.qty or 1
     if Same(o.from, me) then
         if o.status == ACCEPTED and was ~= ACCEPTED then
-            ns.Print(("%s accepted your order: %dx %s."):format(DisplayName(o.by), qty, item)); Ping()
+            local pos = ns.QueuePosition(o)
+            ns.Print(("%s accepted your order: %dx %s%s."):format(DisplayName(o.by), qty, item,
+                pos and pos > 1 and (" - you're #%d in their queue"):format(pos) or "")); Ping()
+            Toast("Order accepted", ("%s will craft your %dx %s"):format(DisplayName(o.by), qty, item), o)
         elseif o.status == CRAFTED and was ~= CRAFTED then
             ns.Print(("%s crafted your %dx %s - it's on its way by mail."):format(DisplayName(o.by), qty, item)); Ping()
         elseif o.status == SENT and was ~= SENT then
             ns.Print(("%s mailed your %dx %s - check your mailbox!"):format(DisplayName(o.by), qty, item)); Ping()
+            Toast("Your order is in the mail", ("%dx %s from %s"):format(qty, item, DisplayName(o.by)), o)
         elseif o.status == OPEN and was == ACCEPTED then
             ns.Print(("%s can't do your order (%s) - it's open to everyone again."):format("The crafter", item))
         end
@@ -215,16 +229,18 @@ local function Notify(o, was)
     if o.status == OPEN and (was == nil or was ~= OPEN) then
         if Same(o.to, me) then
             ns.Print(("New craft order for you: %s wants %dx %s. Type /anvil orders"):format(DisplayName(o.from), qty, item)); Ping()
+            Toast("New craft order for you", ("%s wants %dx %s"):format(DisplayName(o.from), qty, item), o)
         elseif o.to == "" and MyCrafter(o.recipe, o.prof) then
             ns.Print(("New guild order you can craft: %s wants %dx %s. Type /anvil orders"):format(DisplayName(o.from), qty, item)); Ping()
+            Toast("New guild order", ("%s wants %dx %s - you can craft it"):format(DisplayName(o.from), qty, item), o)
         end
     elseif o.status == CANCELLED and Same(o.by, me) and was and ACTIVE[was] then
         ns.Print(("%s cancelled the order for %s."):format(DisplayName(o.from), item))
     end
 end
 
-ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated, prof, note)
-    updated, qty = tonumber(updated), tonumber(qty)
+ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated, prof, note, placed)
+    updated, qty, placed = tonumber(updated), tonumber(qty), tonumber(placed)
     if not id or id == "" or #id > 16 or not from or from == "" or not recipe or recipe == "" then return end
     if not updated or not qty or not KNOWN[status] then return end
     to, by = to or "", by or ""
@@ -244,6 +260,8 @@ ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated,
         o = { id = id, placed = updated }
         Orders()[id] = o
     end
+    -- when it was really placed (decides the place in the crafter's queue); never in the future
+    if placed and placed > 0 and placed <= updated then o.placed = placed end
     o.from, o.to, o.by, o.status, o.updated = from, to, by, status, updated
     o.qty = math.max(1, math.min(MAX_QTY, math.floor(qty)))
     o.recipe = recipe:sub(1, 1) == "~" and recipe:sub(2) or (tonumber(recipe) or recipe)
@@ -256,47 +274,117 @@ end
 ---------------------------------------------------------------------------
 -- The list for the window
 ---------------------------------------------------------------------------
--- How much an order concerns me: lower = nearer the top.
-local function Rank(o)
-    local me = Me()
-    if #ns.OrderActions(o) > 0 and not (Same(o.from, me) and o.status ~= SENT) then return 1 end -- waiting on me
-    if Same(o.by, me) and ACTIVE[o.status] then return 2 end
-    if Same(o.from, me) and ACTIVE[o.status] then return 3 end
-    if ACTIVE[o.status] then return 4 end
-    return 5
+-- A crafter's queue: the orders they accepted and haven't crafted yet, first ordered = first served.
+local function QueueOf(crafter)
+    local q = {}
+    if not crafter or crafter == "" then return q end
+    for _, o in pairs(Orders()) do
+        if o.status == ACCEPTED and Same(o.by, crafter) then q[#q + 1] = o end
+    end
+    table.sort(q, function(a, b)
+        if (a.placed or 0) ~= (b.placed or 0) then return (a.placed or 0) < (b.placed or 0) end
+        return a.id < b.id
+    end)
+    return q
 end
 
-function ns.OrderList()
-    local list = {}
-    local now = Now()
+-- Place in the crafter's queue (1 = being worked on next), and how long that queue is.
+function ns.QueuePosition(o)
+    if not o or o.status ~= ACCEPTED or not o.by or o.by == "" then return nil end
+    local q = QueueOf(o.by)
+    for i, x in ipairs(q) do if x == o then return i, #q end end
+end
+
+local function ByPlaced(a, b)
+    if (a.placed or 0) ~= (b.placed or 0) then return (a.placed or 0) < (b.placed or 0) end
+    return a.id < b.id
+end
+local function NewestFirst(a, b) return (a.updated or 0) > (b.updated or 0) end
+
+-- The Orders tab, in sections. filter: nil (everything) or one section's key.
+local SECTIONS = {
+    { key = "action", title = "Waiting on you" },
+    { key = "queue", title = "Your crafting queue" },
+    { key = "mine", title = "Your orders" },
+    { key = "guild", title = "Open guild orders" },
+    { key = "others", title = "In progress in the guild" },
+    { key = "history", title = "Finished (last 3 days)" },
+}
+ns.ORDER_SECTIONS = SECTIONS
+
+local function SectionOf(o, me)
+    local mine, crafting = Same(o.from, me), Same(o.by, me)
+    if not ACTIVE[o.status] then return "history" end
+    if mine and o.status == SENT then return "action" end                  -- arrived? click Got it
+    if not mine and o.status == OPEN and Same(o.to, me) then return "action" end -- asked of you by name
+    if crafting then return "queue" end
+    if mine then return "mine" end
+    if o.status == OPEN and o.to == "" then return "guild" end
+    return "others"
+end
+ns.OrderSection = function(o) return SectionOf(o, Me()) end
+
+function ns.OrderSections()
+    local me, now = Me(), Now()
+    local by = {}
+    for _, sec in ipairs(SECTIONS) do by[sec.key] = {} end
     for _, o in pairs(Orders()) do
         if ACTIVE[o.status] or now - (o.updated or 0) < KEEP_CLOSED then
-            list[#list + 1] = { o = o, rank = Rank(o) }
+            local list = by[SectionOf(o, me)]
+            list[#list + 1] = o
         end
     end
-    table.sort(list, function(a, b)
-        if a.rank ~= b.rank then return a.rank < b.rank end
-        return (a.o.updated or 0) > (b.o.updated or 0)
+    -- open guild orders you can craft come first
+    local canDo = {}
+    for _, o in ipairs(by.guild) do canDo[o] = MyCrafter(o.recipe, o.prof) and 1 or 0 end
+    table.sort(by.action, ByPlaced)
+    table.sort(by.queue, function(a, b)
+        -- crafted ones (ready to mail) first, then the queue in order
+        if (a.status == CRAFTED) ~= (b.status == CRAFTED) then return a.status == CRAFTED end
+        return ByPlaced(a, b)
     end)
+    table.sort(by.mine, ByPlaced)
+    table.sort(by.guild, function(a, b)
+        if canDo[a] ~= canDo[b] then return canDo[a] > canDo[b] end
+        return ByPlaced(a, b)
+    end)
+    table.sort(by.others, ByPlaced)
+    table.sort(by.history, NewestFirst)
     local out = {}
-    for i, e in ipairs(list) do out[i] = e.o end
+    for _, sec in ipairs(SECTIONS) do
+        out[#out + 1] = { key = sec.key, title = sec.title, orders = by[sec.key], canDo = canDo }
+    end
     return out
 end
 
--- How many orders are waiting for me to do something (for the sidebar badge).
+-- Everything, in section order (the mailbox panel and tests use this).
+function ns.OrderList()
+    local out = {}
+    for _, sec in ipairs(ns.OrderSections()) do
+        for _, o in ipairs(sec.orders) do out[#out + 1] = o end
+    end
+    return out
+end
+
+-- How many orders are waiting for me to do something (for the badges).
 function ns.OrdersWaiting()
     local n = 0
-    for _, o in pairs(Orders()) do
-        if ACTIVE[o.status] and Rank(o) == 1 then n = n + 1 end
+    for _, sec in ipairs(ns.OrderSections()) do
+        if sec.key == "action" then n = n + #sec.orders end
     end
     return n
 end
+
+function ns.CanCraftOrder(o) return MyCrafter(o.recipe, o.prof) ~= nil end
 
 function ns.OrderStatusText(o)
     local by = DisplayName(o.by)
     if o.status == OPEN then
         return o.to ~= "" and ("Waiting for " .. DisplayName(o.to)) or "Waiting for a crafter"
-    elseif o.status == ACCEPTED then return "Accepted by " .. by
+    elseif o.status == ACCEPTED then
+        local pos, len = ns.QueuePosition(o)
+        if pos then return ("#%d of %d in %s's queue"):format(pos, len, by) end
+        return "Accepted by " .. by
     elseif o.status == CRAFTED then return "Crafted by " .. by .. " - mailing"
     elseif o.status == SENT then return "Mailed by " .. by
     elseif o.status == DONE then return "Received"
@@ -380,6 +468,23 @@ local function Materials(o)
         if id then want[id] = (want[id] or 0) + need * (o.qty or 1); any = true end
     end
     return any and want or nil
+end
+
+-- For tooltips: { { id = itemID, need = n, have = n, name = text }, ... } or nil.
+function ns.RecipeMaterials(recipe, qty)
+    local want = Materials({ recipe = recipe, qty = qty or 1 })
+    if not want then return nil end
+    local ids = {}
+    for id in pairs(want) do ids[id] = true end
+    local have = BagCounts(ids)
+    local out = {}
+    for id, n in pairs(want) do
+        local name = ItemName(id)
+        if not name and C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
+        out[#out + 1] = { id = id, need = n, have = have[id] or 0, name = name or ("Item #" .. id) }
+    end
+    table.sort(out, function(a, b) return a.name < b.name end)
+    return out
 end
 
 ---------------------------------------------------------------------------
