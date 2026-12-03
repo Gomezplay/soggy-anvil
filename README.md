@@ -1,5 +1,5 @@
 # The Soggy Anvil
-Murlock Bath Water's guild crafting directory. Mrglglgl!
+Murloc Bath Water's guild crafting directory. Mrglglgl!
 
 Share which profession recipes you know with your guild, and look up who can craft what.
 

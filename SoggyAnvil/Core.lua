@@ -1,4 +1,4 @@
--- The Soggy Anvil: share profession recipes with your guild (made for Murlock Bath Water).
+-- The Soggy Anvil: share profession recipes with your guild (made for Murloc Bath Water).
 --
 -- How syncing works (all over the hidden GUILD addon channel):
 --   R                                  "roll call" - everyone online announces what they have
