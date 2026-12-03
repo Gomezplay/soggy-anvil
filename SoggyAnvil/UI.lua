@@ -120,6 +120,8 @@ local function FlatButton(parent, w, h, label)
     return b
 end
 
+ns.Skin = { C = C, Tex = Tex, Border = Border, Text = Text, FlatButton = FlatButton }
+
 ---------------------------------------------------------------------------
 -- State
 ---------------------------------------------------------------------------
@@ -134,6 +136,16 @@ local entriesMode = "recipes" -- the view the current list was built for
 local onlineOnly = false
 local offset = 0
 local updatingSlider = false
+local resetScroll = false -- set by ResetScroll(): the next refresh starts at the top
+local lastQuery = ""
+local orderDialog
+local function ResetScroll() offset = 0; resetScroll = true end
+
+local ORDER_STATUS = {
+    open = { "Open", "ffffc75c" }, accepted = { "Accepted", "ff5fb4ff" }, crafted = { "Crafted", "ff5fd35f" },
+    sent = { "Mailed", "ff5fd35f" }, done = { "Received", "ff998a75" }, cancelled = { "Cancelled", "ff998a75" },
+}
+
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -182,9 +194,17 @@ local function InsertLink(text)
     if fn then return fn(text) end
 end
 
+-- Open a whisper to a guildmate with `text` ready to send (not sent - they press Enter).
+-- The game's own "send tell" handles names with a surname ("Yasuo Hasakey"); "/w Name text" would cut at the space.
 local function OpenWhisper(key, text)
+    local name = ShortName(key)
+    local sendTell = ChatFrame_SendTell or (ChatFrameUtil and ChatFrameUtil.SendTell)
+    if sendTell and pcall(sendTell, name) then
+        if text and text ~= "" then InsertLink(text) end
+        return
+    end
     local fn = ChatFrame_OpenChat or (ChatFrameUtil and ChatFrameUtil.OpenChat)
-    if fn then fn("/w " .. ShortName(key) .. " " .. (text or "")) end
+    if fn then fn("/w " .. name .. " " .. (text or "")) end
 end
 
 ---------------------------------------------------------------------------
@@ -276,6 +296,24 @@ local function BuildMemberEntries(q)
     end)
 end
 
+local function BuildOrderEntries(q)
+    for _, o in ipairs(ns.OrderList and ns.OrderList() or {}) do
+        if not profFilter or profFilter == o.prof then
+            if Matches(q, ns.OrderItemName(o), o.prof, ns.OrderName(o.from), ns.OrderName(o.by), ns.OrderName(o.to)) then
+                entries[#entries + 1] = { o = o }
+            end
+        end
+    end
+end
+
+-- Identity of a row, so a refresh can keep the same row at the top of the list.
+local function EntryId(e)
+    if not e then return nil end
+    if e.o then return "o:" .. e.o.id end
+    if e.crafters then return "r:" .. e.prof .. "" .. tostring(e.name) end
+    return "m:" .. tostring(e.key)
+end
+
 -- Professions in the guild, with how many members have each.
 local function ProfessionCounts()
     local counts, list = {}, {}
@@ -307,7 +345,36 @@ local function UpdateRows()
             row:Hide()
         else
             row.stripe:SetShown((i + offset) % 2 == 0)
-            if entriesMode == "recipes" then
+            row.act1:Hide(); row.act2:Hide()
+            row.right:SetPoint("RIGHT", -10, 0)
+            if entriesMode == "orders" then
+                local o = e.o
+                local id = type(o.recipe) == "number" and o.recipe or nil
+                row.icon.icon:SetTexture((id and ns.RecipeIcon(id)) or ProfIcon(o.prof))
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText(("|cffffc75c%dx|r %s"):format(o.qty or 1, ns.OrderItemName(o)))
+                local st = ORDER_STATUS[o.status] or { o.status, MUTED_HEX }
+                row.sub:SetText("|c" .. st[2] .. st[1] .. "|r")
+                local me = ns.MyKey()
+                local from = ns.SameChar(o.from, me) and "You" or ColoredName(o.from)
+                local to = (o.by ~= "" and o.by) or o.to
+                local toText = to == "" and ("|c" .. MUTED_HEX .. "anyone|r") or (ns.SameChar(to, me) and "you" or ColoredName(to))
+                row.right:SetText(from .. " |c" .. MUTED_HEX .. "->|r " .. toText)
+                local acts = ns.OrderActions(o)
+                local last
+                for k, btn in ipairs({ row.act1, row.act2 }) do
+                    local a = acts[k]
+                    if a then
+                        btn.label:SetText(a[1])
+                        btn.orderId, btn.newStatus = o.id, a[2]
+                        btn:ClearAllPoints()
+                        if last then btn:SetPoint("RIGHT", last, "LEFT", -4, 0) else btn:SetPoint("RIGHT", -6, 0) end
+                        btn:Show()
+                        last = btn
+                    end
+                end
+                if last then row.right:SetPoint("RIGHT", last, "LEFT", -8, 0) end
+            elseif entriesMode == "recipes" then
                 row.icon.icon:SetTexture((e.id and ns.RecipeIcon(e.id)) or ProfIcon(e.prof))
                 row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 row.name:SetText(e.name)
@@ -362,7 +429,9 @@ local function UpdateRows()
     -- empty state
     if #entries == 0 then
         local anyData = #ns.VisibleChars() > 0
-        if not IsInGuild() then
+        if entriesMode == "orders" then
+            emptyText:SetText("No craft orders yet.\n\nRight-click any recipe to order it from a guildmate.\nOrders for you show up here, with Accept / Crafted buttons.")
+        elseif not IsInGuild() then
             emptyText:SetText("You're not in a guild yet.\n\nJoin one to share recipes with guildmates.")
         elseif not anyData then
             emptyText:SetText("No recipes shared yet.\n\nOpen your profession window to share yours.\nGuildmates with The Soggy Anvil will show up here automatically.")
@@ -375,12 +444,36 @@ local function UpdateRows()
     end
 end
 
+
+
 local function RowOnEnter(self)
     self.hover:Show()
     self.accent:Show()
     local e = self.entry
     if not e or self.entryMode ~= mode then return end
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    if mode == "orders" then
+        local o = e.o
+        local id = type(o.recipe) == "number" and o.recipe or nil
+        local ok = id and pcall(GameTooltip.SetHyperlink, GameTooltip, "spell:" .. id)
+        if not ok then GameTooltip:SetText(ns.OrderItemName(o), 1, 1, 1) end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddDoubleLine("Amount", tostring(o.qty or 1), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        GameTooltip:AddDoubleLine("Ordered by", ns.OrderName(o.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        GameTooltip:AddDoubleLine("Asked", ns.OrderName(o.to), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        GameTooltip:AddDoubleLine("Status", ns.OrderStatusText(o), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        if o.placed then
+            GameTooltip:AddDoubleLine("Placed", date("%Y-%m-%d %H:%M", o.placed), C.gold[1], C.gold[2], C.gold[3], 0.7, 0.7, 0.7)
+        end
+        if o.note and o.note ~= "" then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine('"' .. o.note .. '"', 1, 1, 1, true)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Click: whisper about this order", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+        return
+    end
     if mode == "recipes" then
         local ok = e.id and pcall(GameTooltip.SetHyperlink, GameTooltip, "spell:" .. e.id)
         if not ok then GameTooltip:SetText(e.name, 1, 1, 1) end
@@ -393,6 +486,7 @@ local function RowOnEnter(self)
         end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Click: whisper an online crafter", 0.6, 0.6, 0.6)
+        GameTooltip:AddLine("Right-click: order it", 0.6, 0.6, 0.6)
         GameTooltip:AddLine("Shift-click: link recipe in chat", 0.6, 0.6, 0.6)
     else
         GameTooltip:SetText(ColoredName(e.key))
@@ -424,17 +518,39 @@ local function RowOnLeave(self)
     GameTooltip:Hide()
 end
 
-local function RowOnClick(self)
+local function RowOnClick(self, button)
     local e = self.entry
     if not e or self.entryMode ~= mode then return end
+    if mode == "orders" then
+        local o = e.o
+        local me = ns.MyKey()
+        local other = ns.SameChar(o.from, me) and ((o.by ~= "" and o.by) or o.to) or o.from
+        if not other or other == "" then
+            ns.Print("Nobody has taken this order yet.")
+            return
+        end
+        local id = type(o.recipe) == "number" and o.recipe or nil
+        local function whisper(link)
+            OpenWhisper(other, ("About the order for %dx %s: "):format(o.qty or 1, link or ns.OrderItemName(o)))
+        end
+        if id then ns.CraftLink(id, ns.OrderItemName(o), whisper) else whisper() end
+        return
+    end
+    if mode == "recipes" and button == "RightButton" then
+        if ns.OpenOrderDialog then ns.OpenOrderDialog(e) end
+        return
+    end
     if mode == "recipes" then
         if IsShiftKeyDown() then
-            InsertLink((e.id and ns.SpellLink(e.id)) or e.name)
+            if e.id then ns.CraftLink(e.id, e.name, InsertLink) else InsertLink(e.name) end
             return
         end
         for _, key in ipairs(e.crafters) do
             if key ~= ns.MyKey() and ns.IsOnline(key) then
-                OpenWhisper(key, "Hi! Could you craft " .. e.name .. " for me? ")
+                local function whisper(link)
+                    OpenWhisper(key, "Hi! Could you craft " .. (link or e.name) .. " for me? ")
+                end
+                if e.id then ns.CraftLink(e.id, e.name, whisper) else whisper(e.name) end
                 return
             end
         end
@@ -455,7 +571,7 @@ function ns.ShowMember(key)
     memberFilter = key
     mode = "recipes"
     profFilter = nil
-    offset = 0
+    ResetScroll()
     searchBox:SetText("")
     searchBox:ClearFocus()
     ns.RefreshUI()
@@ -464,7 +580,7 @@ end
 local function ClearMember()
     if not memberFilter then return end
     memberFilter = nil
-    offset = 0
+    ResetScroll()
     ns.RefreshUI()
 end
 
@@ -520,6 +636,9 @@ local sidebar, profLabel
 local function UpdateSidebar()
     navButtons.recipes:SetSelected(mode == "recipes")
     navButtons.members:SetSelected(mode == "members")
+    navButtons.orders:SetSelected(mode == "orders")
+    local waiting = ns.OrdersWaiting and ns.OrdersWaiting() or 0
+    navButtons.orders.count:SetText(waiting > 0 and ("|cffff7f3f" .. waiting .. "|r") or "")
 
     local list, counts = ProfessionCounts()
     if profFilter and not counts[profFilter] then profFilter = nil end
@@ -539,7 +658,7 @@ local function UpdateSidebar()
                 b:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", -2, -6 - (i - 1) * 28)
                 b:SetScript("OnClick", function(self)
                     profFilter = self.prof
-                    offset = 0
+                    ResetScroll()
                     ns.RefreshUI()
                 end)
                 profButtons[i] = b
@@ -651,14 +770,18 @@ local function CreateUI()
 
     navButtons.recipes = NavButton(sidebar, "Interface\\Icons\\INV_Misc_Book_09", "Recipes")
     navButtons.recipes:SetPoint("TOPLEFT", viewLabel, "BOTTOMLEFT", -2, -6)
-    navButtons.recipes:SetScript("OnClick", function() mode = "recipes"; memberFilter = nil; offset = 0; ns.RefreshUI() end)
+    navButtons.recipes:SetScript("OnClick", function() mode = "recipes"; memberFilter = nil; ResetScroll(); ns.RefreshUI() end)
 
     navButtons.members = NavButton(sidebar, "Interface\\Icons\\INV_Misc_Head_Human_01", "Members")
     navButtons.members:SetPoint("TOPLEFT", navButtons.recipes, "BOTTOMLEFT", 0, 0)
-    navButtons.members:SetScript("OnClick", function() mode = "members"; memberFilter = nil; offset = 0; ns.RefreshUI() end)
+    navButtons.members:SetScript("OnClick", function() mode = "members"; memberFilter = nil; ResetScroll(); ns.RefreshUI() end)
+
+    navButtons.orders = NavButton(sidebar, "Interface\\Icons\\INV_Letter_15", "Orders")
+    navButtons.orders:SetPoint("TOPLEFT", navButtons.members, "BOTTOMLEFT", 0, 0)
+    navButtons.orders:SetScript("OnClick", function() mode = "orders"; memberFilter = nil; ResetScroll(); ns.RefreshUI() end)
 
     profLabel = SectionLabel(sidebar, "PROFESSIONS")
-    profLabel:SetPoint("TOPLEFT", navButtons.members, "BOTTOMLEFT", 2, -14)
+    profLabel:SetPoint("TOPLEFT", navButtons.orders, "BOTTOMLEFT", 2, -14)
 
     statsText = Text(sidebar, 11, C.muted)
     statsText:SetWordWrap(true)
@@ -687,8 +810,11 @@ local function CreateUI()
     placeholder:SetPoint("LEFT", 28, 0)
     placeholder:SetText("Search recipes, members, professions...")
     searchBox:SetScript("OnTextChanged", function(self)
-        placeholder:SetShown(self:GetText() == "")
-        offset = 0
+        local text = self:GetText() or ""
+        placeholder:SetShown(text == "")
+        if text == lastQuery then return end -- the game re-reporting the same text: keep the scroll position
+        lastQuery = text
+        ResetScroll()
         ns.Debounce("search", 0.15, ns.RefreshUI)
     end)
     memberChip = CreateFrame("Button", nil, searchBox)
@@ -741,7 +867,7 @@ local function CreateUI()
     onlineToggle:SetScript("OnClick", function()
         onlineOnly = not onlineOnly
         tick:SetShown(onlineOnly)
-        offset = 0
+        ResetScroll()
         ns.RefreshUI()
     end)
     onlineToggle:SetScript("OnEnter", function() box:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
@@ -766,7 +892,7 @@ local function CreateUI()
         row:SetHeight(ROW_H)
         row:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
         row:SetPoint("TOPRIGHT", 0, -(i - 1) * ROW_H)
-        row:RegisterForClicks("LeftButtonUp")
+        row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 
         row.stripe = Tex(row, "BACKGROUND", C.rowAlt); row.stripe:SetAllPoints()
         row.hover = Tex(row, "BACKGROUND", C.hover, 1); row.hover:SetAllPoints(); row.hover:Hide()
@@ -787,6 +913,17 @@ local function CreateUI()
         row.right = Text(row, 12, C.text, "RIGHT")
         row.right:SetPoint("LEFT", row.sub, "RIGHT", 8, 0)
         row.right:SetPoint("RIGHT", -10, 0)
+
+        -- order buttons (Accept / Crafted / ...), only in the Orders view
+        for _, k in ipairs({ "act1", "act2" }) do
+            local b = FlatButton(row, 66, 20, "")
+            b.label:SetFont(FONT, 11, "")
+            b:HookScript("OnClick", function(btn)
+                if btn.orderId and btn.newStatus then ns.SetOrderStatus(btn.orderId, btn.newStatus) end
+            end)
+            b:Hide()
+            row[k] = b
+        end
 
         row:SetScript("OnEnter", RowOnEnter)
         row:SetScript("OnLeave", RowOnLeave)
@@ -853,10 +990,12 @@ function ns.UpdateStatus()
         statusText:SetText(("|cffffc75cSharing with guild...|r  %d messages left"):format(q))
     elseif ns.LinkState() == "waiting" then
         statusText:SetText("Listening for guildmates with The Soggy Anvil...   Type /anvil status for details")
+    elseif mode == "orders" then
+        statusText:SetText("Click an order to whisper about it   -   Crafted orders get mailed from the mailbox panel")
     elseif mode == "recipes" and memberFilter then
         statusText:SetText("Showing " .. ShortName(memberFilter) .. "'s recipes   -   Click the name tag (or Backspace) to see everyone")
     elseif mode == "recipes" then
-        statusText:SetText("Click a recipe to whisper a crafter   -   Shift-click to link it   -   Hover to see everyone")
+        statusText:SetText("Click: whisper a crafter   -   Right-click: order it   -   Shift-click: link it")
     else
         statusText:SetText("Click a member to see their recipes")
     end
@@ -864,6 +1003,10 @@ end
 
 function ns.RefreshUI()
     if not frame or not frame:IsShown() then return end
+    -- keep the same row at the top, unless the view or search changed
+    local anchor = (not resetScroll and entriesMode == mode) and EntryId(entries[offset + 1]) or nil
+    local anchorOffset = offset
+    resetScroll = false
     wipe(entries)
     local q = (searchBox:GetText() or ""):lower():match("^%s*(.-)%s*$")
 
@@ -883,16 +1026,36 @@ function ns.RefreshUI()
         placeholder:SetText("Search recipes, members, professions...")
         placeholder:SetPoint("LEFT", 28, 0)
     end
-    if mode == "recipes" then
+    if mode == "orders" then
+        BuildOrderEntries(q)
+        countText:SetText(("%d orders"):format(#entries))
+    elseif mode == "recipes" then
         BuildRecipeEntries(q)
         countText:SetText(("%d recipes"):format(#entries))
     else
         BuildMemberEntries(q)
         countText:SetText(("%d members"):format(#entries))
     end
+    if anchor then
+        offset = anchorOffset
+        for i, e in ipairs(entries) do
+            if EntryId(e) == anchor then offset = i - 1; break end
+        end
+    end
     UpdateSidebar()
     ns.UpdateStatus()
     UpdateRows()
+end
+
+function ns.ShowOrders()
+    if not frame then CreateUI() end
+    frame:Show()
+    mode = "orders"
+    memberFilter = nil
+    profFilter = nil
+    searchBox:SetText("")
+    ResetScroll()
+    ns.RefreshUI()
 end
 
 function ns.ShowUI(search)
@@ -901,7 +1064,7 @@ function ns.ShowUI(search)
     if search then
         mode = "recipes"
         memberFilter = nil
-        offset = 0
+        ResetScroll()
         searchBox:SetText(search)
     end
     ns.RefreshUI()
@@ -913,4 +1076,141 @@ function ns.ToggleUI()
     else
         ns.ShowUI()
     end
+end
+
+---------------------------------------------------------------------------
+-- Order dialog: right-click a recipe
+---------------------------------------------------------------------------
+local function BuildOrderDialog()
+    local d = CreateFrame("Frame", "SoggyAnvilOrderDialog", frame)
+    d:SetSize(340, 236)
+    d:SetPoint("CENTER", frame, "CENTER", 60, 20)
+    d:SetFrameStrata("DIALOG")
+    d:EnableMouse(true)
+    Tex(d, "BACKGROUND", C.bg):SetAllPoints()
+    Border(d, C.gold)
+    local head = Tex(d, "ARTWORK", C.header)
+    head:SetPoint("TOPLEFT", 1, -1); head:SetPoint("TOPRIGHT", -1, -1); head:SetHeight(26)
+    local title = Text(d, 13, C.gold)
+    title:SetPoint("TOPLEFT", 12, -8)
+    title:SetText("Order a craft")
+    tinsert(UISpecialFrames, "SoggyAnvilOrderDialog")
+
+    d.icon = IconBox(d, 32)
+    d.icon:SetPoint("TOPLEFT", 14, -38)
+    d.item = Text(d, 14, C.text)
+    d.item:SetPoint("LEFT", d.icon, "RIGHT", 10, 6)
+    d.item:SetPoint("RIGHT", -12, 0)
+    d.prof = Text(d, 10, C.muted)
+    d.prof:SetPoint("TOPLEFT", d.item, "BOTTOMLEFT", 0, -3)
+
+    local function Label(text, y)
+        local l = Text(d, 12, C.goldDim)
+        l:SetPoint("TOPLEFT", 16, y)
+        l:SetText(text)
+        return l
+    end
+
+    -- how many
+    Label("How many", -88)
+    d.minus = FlatButton(d, 24, 22, "-")
+    d.minus:SetPoint("TOPLEFT", 110, -84)
+    d.qtyText = Text(d, 14, C.text, "CENTER")
+    d.qtyText:SetPoint("LEFT", d.minus, "RIGHT", 4, 0)
+    d.qtyText:SetWidth(40)
+    d.plus = FlatButton(d, 24, 22, "+")
+    d.plus:SetPoint("LEFT", d.qtyText, "RIGHT", 4, 0)
+    local function SetQty(n)
+        d.qty = math.max(1, math.min(200, n))
+        d.qtyText:SetText(tostring(d.qty))
+    end
+    d.SetQty = SetQty
+    d.minus:SetScript("OnClick", function() SetQty(d.qty - (IsShiftKeyDown() and 5 or 1)) end)
+    d.plus:SetScript("OnClick", function() SetQty(d.qty + (IsShiftKeyDown() and 5 or 1)) end)
+    local hint = Text(d, 10, C.muted)
+    hint:SetPoint("LEFT", d.plus, "RIGHT", 8, 0)
+    hint:SetText("Shift: 5 at a time")
+
+    -- from whom
+    Label("Crafter", -120)
+    d.who = FlatButton(d, 200, 22, "")
+    d.who:SetPoint("TOPLEFT", 110, -116)
+    d.who.label:SetFont(FONT, 11, "")
+    d.who:SetScript("OnClick", function(_, button)
+        local n = #d.choices
+        if n == 0 then return end
+        d.choice = (button == "RightButton") and ((d.choice - 2) % n + 1) or (d.choice % n + 1)
+        d.UpdateWho()
+    end)
+    d.who:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    function d.UpdateWho()
+        local key = d.choices[d.choice]
+        if key == "" then
+            d.who.label:SetText("Anyone who can craft it  |cff998a75(click to pick)|r")
+        else
+            local online = ns.IsOnline(key) and "|cff5fd35fonline|r" or "|cff998a75offline|r"
+            d.who.label:SetText(ShortName(key) .. "  " .. online)
+        end
+    end
+
+    -- note
+    Label("Note", -152)
+    d.note = CreateFrame("EditBox", nil, d)
+    d.note:SetSize(200, 22)
+    d.note:SetPoint("TOPLEFT", 110, -148)
+    d.note:SetAutoFocus(false)
+    d.note:SetFont(FONT, 11, "")
+    d.note:SetTextColor(C.text[1], C.text[2], C.text[3])
+    d.note:SetTextInsets(6, 6, 0, 0)
+    d.note:SetMaxLetters(60)
+    Tex(d.note, "BACKGROUND", C.input):SetAllPoints()
+    Border(d.note, C.border)
+    d.note:SetScript("OnEscapePressed", d.note.ClearFocus)
+    d.note:SetScript("OnEnterPressed", d.note.ClearFocus)
+
+    -- buttons
+    d.place = FlatButton(d, 140, 26, "Place order")
+    d.place:SetPoint("BOTTOMRIGHT", -14, 14)
+    d.cancel = FlatButton(d, 90, 26, "Cancel")
+    d.cancel:SetPoint("RIGHT", d.place, "LEFT", -8, 0)
+    d.cancel:SetScript("OnClick", function() d:Hide() end)
+    d.place:SetScript("OnClick", function()
+        local e = d.entry
+        if not e then return end
+        local note = d.note:GetText() or ""
+        ns.PlaceOrder(e.id or e.name, e.prof, d.qty, d.choices[d.choice], note)
+        d:Hide()
+        ns.ShowOrders()
+    end)
+    d:Hide()
+    return d
+end
+
+function ns.OpenOrderDialog(e)
+    if not frame or not e then return end
+    orderDialog = orderDialog or BuildOrderDialog()
+    local d = orderDialog
+    d.entry = e
+    d.icon.icon:SetTexture((e.id and ns.RecipeIcon(e.id)) or ProfIcon(e.prof))
+    d.item:SetText(e.name)
+    d.prof:SetText(InlineIcon(ProfIcon(e.prof), 11) .. " " .. e.prof)
+    d.SetQty(1)
+    d.note:SetText("")
+    -- who can craft it: anyone (default), then each crafter, online ones first; never yourself
+    d.choices = { "" }
+    local me = ns.MyKey()
+    for _, key in ipairs(e.crafters or {}) do
+        if not ns.IsMine(key) and not ns.SameChar(key, me) then d.choices[#d.choices + 1] = key end
+    end
+    d.choice = 1
+    -- the person you were looking at (member page) is picked straight away
+    if memberFilter then
+        for i, key in ipairs(d.choices) do if key == memberFilter then d.choice = i end end
+    end
+    if #d.choices == 1 and ns.MyCrafterFor and ns.MyCrafterFor(e.id or e.name, e.prof) then
+        ns.Print("Only you know this recipe so far - the order goes to anyone who learns it.")
+    end
+    d.UpdateWho()
+    d:Show()
+    d:Raise()
 end

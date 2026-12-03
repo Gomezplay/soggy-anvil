@@ -7,6 +7,7 @@
 --   Q^char^prof[^ts^1,4,7]             "please send char/prof" - or only the listed parts of version ts
 --   D^char^prof^ts^skill^max^i^n^ids   one chunk (i of n) of the recipe list
 --   L^char^prof1,prof2                 the full list of professions that char currently has
+--   O^id^from^to^recipe^qty^status^by^updated^prof^note   a craft order (see Orders.lua)
 --   A^char                             "please announce (V) everything you have for char" (sent when an L
 --                                      names a profession we have nothing for - the V was probably lost)
 --
@@ -19,7 +20,7 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local VERSION = "1.3.0"
+local VERSION = "1.4.0"
 ns.VERSION = VERSION
 
 local PREFIX = "SoggyAnvil2"
@@ -96,6 +97,53 @@ end
 function ns.SpellLink(id)
     if C_Spell and C_Spell.GetSpellLink then return C_Spell.GetSpellLink(id) end
     if GetSpellLink then return GetSpellLink(id) end
+end
+
+-- The item a recipe makes (nil for things like enchants).
+local productOf = {}
+function ns.RecipeProduct(id)
+    if type(id) ~= "number" then return nil end
+    local v = productOf[id]
+    if v ~= nil then return v or nil end
+    local out
+    if C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic then
+        local ok, sch = pcall(C_TradeSkillUI.GetRecipeSchematic, id, false)
+        local o = ok and type(sch) == "table" and sch.outputItemID
+        if type(o) == "number" and not IsSecret(o) and o > 0 then out = o end
+    end
+    productOf[id] = out or false
+    return out
+end
+
+local function ItemLink(item)
+    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    if not fn then return nil end
+    local ok, _, link = pcall(fn, item)
+    if ok and type(link) == "string" and not IsSecret(link) and link:find("|H", 1, true) then return link end
+end
+
+-- Best link for a recipe: the item it makes, else the recipe spell, else its name.
+-- The item may not be loaded yet, so the answer comes through `done(link)` (at most ~1.5s later).
+function ns.CraftLink(id, name, done)
+    local function fallback()
+        local ok, l = pcall(ns.SpellLink, id)
+        if ok and type(l) == "string" and not IsSecret(l) and l ~= "" then return l end
+        return name
+    end
+    local item = ns.RecipeProduct(id)
+    if not item then done(fallback()); return end
+    local link = ItemLink(item)
+    if link then done(link); return end
+    if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, item) end
+    local tries = 0
+    local function poll()
+        tries = tries + 1
+        local l = ItemLink(item)
+        if l then done(l)
+        elseif tries >= 6 then done(fallback())
+        else C_Timer.After(0.25, poll) end
+    end
+    C_Timer.After(0.25, poll)
 end
 
 function ns.RequestRoster()
@@ -319,10 +367,13 @@ local function Debounce(key, delay, fn)
     end)
 end
 ns.Debounce = Debounce
+ns.GetServerTime = GetServerTime
 
 local function RefreshUISoon()
     Debounce("ui", 0.3, function() if ns.RefreshUI then ns.RefreshUI() end end)
+    if ns.RefreshMailPanel then Debounce("mailpanel", 0.3, ns.RefreshMailPanel) end
 end
+ns.RefreshUISoon = RefreshUISoon
 
 ---------------------------------------------------------------------------
 -- Send queue
@@ -378,6 +429,7 @@ local function QueueCtrl(msg)
 end
 
 function ns.QueueLength() return #ctrlQ + #dataQ end
+ns.QueueCtrl = QueueCtrl
 
 local function ProcessQueue()
     if not IsInGuild() then
@@ -493,6 +545,11 @@ end
 
 local function AnnounceAll()
     QueueCtrl("H^" .. VERSION)
+    -- craft orders I placed or am crafting (Orders.lua)
+    if ns.AnnounceOrders then
+        local ok, err = pcall(ns.AnnounceOrders)
+        if not ok then ns.Log("ERROR announcing orders: %s", tostring(err)) end
+    end
     for char in pairs(DB.mine) do
         local c = DB.chars[char]
         if c and c.guild == ns.guild then
@@ -872,6 +929,7 @@ local function NotePeer(name, version)
 end
 
 local handlers = {}
+ns.handlers = handlers -- Orders.lua adds its message types here
 
 handlers.H = function(sender, version)
     NotePeer(sender, version)
@@ -1346,10 +1404,13 @@ SlashCmdList.SOGGYANVIL = function(msg)
         ns.ToggleMinimapButton()
     elseif cmd == "search" then
         ns.ShowUI(rest)
+    elseif cmd == "orders" or cmd == "order" then
+        if ns.ShowOrders then ns.ShowOrders() end
     else
         ns.Print("Commands:")
         ns.Print("  /anvil - open the window")
         ns.Print("  /anvil search <text> - open the window and search")
+        ns.Print("  /anvil orders - craft orders (right-click a recipe to order it)")
         ns.Print("  /anvil sync - ask the guild for fresh data")
         ns.Print("  /anvil status - is syncing working, and who has the addon")
         ns.Print("  /anvil log [n] - show the last sync events")

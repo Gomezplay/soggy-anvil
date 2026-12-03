@@ -1,0 +1,664 @@
+-- The Soggy Anvil: craft orders.
+--
+-- Someone right-clicks a recipe and orders it (how many, from whom - or anyone who can craft it - and a note).
+-- The order goes to the guild over the addon channel; the crafter accepts it, marks it crafted, and mails it
+-- from the mailbox panel, which fills in the mail for them. Every change is a whole "O" message stamped with
+-- the time it was made: the newest one wins, so a lost or repeated message never breaks anything. Whoever
+-- placed or is crafting an order repeats it on every roll call / heartbeat until it's finished.
+local ADDON, ns = ...
+
+local OPEN, ACCEPTED, CRAFTED, SENT, DONE, CANCELLED = "open", "accepted", "crafted", "sent", "done", "cancelled"
+local ACTIVE = { open = true, accepted = true, crafted = true, sent = true }
+local KNOWN = { open = true, accepted = true, crafted = true, sent = true, done = true, cancelled = true }
+local KEEP_CLOSED = 3 * 86400   -- finished orders are kept (and shown) this long
+local KEEP_ACTIVE = 21 * 86400  -- an order nobody touched for this long is dropped
+local MAX_QTY, NOTE_MAX = 200, 60
+
+local function Now() return (ns.GetServerTime and ns.GetServerTime()) or time() end
+local function Me() return ns.MyKey and ns.MyKey() end
+
+local function Orders()
+    local DB = ns.DB and ns.DB()
+    if not DB then return {} end
+    DB.orders = DB.orders or {}
+    return DB.orders
+end
+
+-- Nothing that would break the message format or chat: ^ | , and line breaks become spaces.
+local function Clean(s, max)
+    s = tostring(s or ""):gsub("[%^|\r\n]", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if max and #s > max then s = s:sub(1, max) end
+    return s
+end
+
+local function Same(a, b)
+    if not a or not b or a == "" or b == "" then return false end
+    return a == b or ns.FullName(a) == ns.FullName(b)
+end
+ns.SameChar = Same
+
+---------------------------------------------------------------------------
+-- Names and recipes
+---------------------------------------------------------------------------
+local function DisplayName(key)
+    if not key or key == "" then return "anyone" end
+    local full = ns.FullName(key) or key
+    return (full:match("^[^-]+")) or full
+end
+ns.OrderName = DisplayName
+
+function ns.OrderItemName(o)
+    if type(o.recipe) == "number" then
+        return ns.SpellName(o.recipe) or ("Recipe #" .. o.recipe)
+    end
+    return tostring(o.recipe)
+end
+
+-- Which of my characters can craft this recipe (nil if none).
+local function MyCrafter(recipe, prof)
+    local DB = ns.DB()
+    local want = ns.TokenKey(recipe)
+    local me = Me()
+    local order = { me }
+    for key in pairs(DB.mine) do if key ~= me then order[#order + 1] = key end end
+    for _, key in ipairs(order) do
+        local c = DB.chars[key]
+        for pname, p in pairs(c and c.profs or {}) do
+            if not prof or prof == "" or pname == prof then
+                for _, t in ipairs(p.recipes or {}) do
+                    if ns.TokenKey(t) == want then return key end
+                end
+            end
+        end
+    end
+end
+ns.MyCrafterFor = MyCrafter
+
+---------------------------------------------------------------------------
+-- Sending
+---------------------------------------------------------------------------
+local function Encode(o)
+    local recipe = type(o.recipe) == "number" and tostring(o.recipe) or ("~" .. Clean(o.recipe, 60))
+    return ("O^%s^%s^%s^%s^%d^%s^%s^%d^%s^%s"):format(o.id, o.from, o.to or "", recipe, o.qty or 1,
+        o.status, o.by or "", o.updated or 0, Clean(o.prof, 30), Clean(o.note, NOTE_MAX))
+end
+
+local function Send(o)
+    if not IsInGuild() then return end
+    local msg = Encode(o)
+    if #msg > 250 then -- long names + note: shorten the note until it fits
+        local over = #msg - 250
+        o = setmetatable({ note = Clean(o.note, math.max(0, #Clean(o.note, NOTE_MAX) - over)) }, { __index = o })
+        msg = Encode(o)
+    end
+    ns.QueueCtrl(msg)
+end
+
+-- On every roll call / heartbeat: repeat the orders I placed or am crafting, so anyone who missed them catches up.
+function ns.AnnounceOrders()
+    local me, now = Me(), Now()
+    if not me then return end
+    for id, o in pairs(Orders()) do
+        local age = now - (o.updated or 0)
+        if (ACTIVE[o.status] and age > KEEP_ACTIVE) or (not ACTIVE[o.status] and age > KEEP_CLOSED) then
+            Orders()[id] = nil
+        elseif (Same(o.from, me) or Same(o.by, me)) and (ACTIVE[o.status] or age < 86400) then
+            Send(o)
+        end
+    end
+end
+
+local function Touch(o)
+    o.updated = math.max(Now(), (o.updated or 0) + 1)
+end
+
+---------------------------------------------------------------------------
+-- Placing and changing orders
+---------------------------------------------------------------------------
+function ns.PlaceOrder(recipe, prof, qty, to, note)
+    local me = Me()
+    if not me or not IsInGuild() then ns.Print("You need to be in a guild to place orders."); return end
+    if recipe == nil then return end
+    qty = math.max(1, math.min(MAX_QTY, math.floor(tonumber(qty) or 1)))
+    local id
+    repeat id = ("%x%04x"):format(Now(), math.random(0, 65535)) until not Orders()[id]
+    local o = {
+        id = id, from = me, to = to or "", recipe = recipe, prof = Clean(prof, 30), qty = qty,
+        status = OPEN, by = "", note = Clean(note, NOTE_MAX), placed = Now(),
+    }
+    Touch(o)
+    Orders()[id] = o
+    Send(o)
+    ns.Log("Placed order %s: %s x%d for %s", id, ns.OrderItemName(o), qty, o.to ~= "" and o.to or "anyone")
+    local who = o.to ~= "" and DisplayName(o.to) or "anyone who can craft it"
+    ns.Print(("Order placed: %dx %s - %s will see it."):format(qty, ns.OrderItemName(o), who))
+    ns.RefreshUISoon()
+    return o
+end
+
+-- What I may do with an order right now: a list of { label, status } (status = what it becomes).
+function ns.OrderActions(o)
+    local me = Me()
+    local acts = {}
+    if not me or not o then return acts end
+    local mine, crafting = Same(o.from, me), Same(o.by, me)
+    if mine then
+        if o.status == SENT then acts[#acts + 1] = { "Got it", DONE } end
+        if o.status == OPEN or o.status == ACCEPTED or o.status == CRAFTED then acts[#acts + 1] = { "Cancel", CANCELLED } end
+    end
+    if crafting then
+        if o.status == ACCEPTED then
+            acts[#acts + 1] = { "Crafted", CRAFTED }
+            acts[#acts + 1] = { "Drop", OPEN }
+        elseif o.status == CRAFTED then
+            acts[#acts + 1] = { "Mailed", SENT }
+        end
+    end
+    if not mine and o.status == OPEN and (o.to == "" or Same(o.to, me)) and MyCrafter(o.recipe, o.prof) then
+        acts[#acts + 1] = { "Accept", ACCEPTED }
+        if Same(o.to, me) then acts[#acts + 1] = { "Decline", OPEN } end
+    end
+    return acts
+end
+
+function ns.SetOrderStatus(id, status, quiet)
+    local o = Orders()[id]
+    local me = Me()
+    if not o or not me or not KNOWN[status] then return end
+    local was = o.status
+    if status == ACCEPTED then
+        o.by = me
+    elseif status == OPEN then
+        if Same(o.by, me) then o.by = "" end           -- dropped: anyone can take it again
+        if Same(o.to, me) then o.to = "" end           -- declined: open to the whole guild
+    end
+    o.status = status
+    Touch(o)
+    Send(o)
+    ns.Log("Order %s: %s -> %s", id, tostring(was), status)
+    if not quiet then
+        local item = ns.OrderItemName(o)
+        if status == ACCEPTED then
+            ns.Print(("You accepted %s's order: %dx %s. Mark it Crafted when it's done."):format(DisplayName(o.from), o.qty, item))
+        elseif status == CRAFTED then
+            ns.Print(("Crafted! Mail it to %s from the mailbox - The Soggy Anvil fills in the mail for you."):format(DisplayName(o.from)))
+        elseif status == CANCELLED then
+            ns.Print(("Order cancelled: %s."):format(item))
+        end
+    end
+    ns.RefreshUISoon()
+end
+
+---------------------------------------------------------------------------
+-- Receiving
+---------------------------------------------------------------------------
+local function Ping()
+    if PlaySound then pcall(PlaySound, (SOUNDKIT and SOUNDKIT.TELL_MESSAGE) or 3081) end
+end
+
+local function Notify(o, was)
+    local me = Me()
+    local item = ns.OrderItemName(o)
+    local qty = o.qty or 1
+    if Same(o.from, me) then
+        if o.status == ACCEPTED and was ~= ACCEPTED then
+            ns.Print(("%s accepted your order: %dx %s."):format(DisplayName(o.by), qty, item)); Ping()
+        elseif o.status == CRAFTED and was ~= CRAFTED then
+            ns.Print(("%s crafted your %dx %s - it's on its way by mail."):format(DisplayName(o.by), qty, item)); Ping()
+        elseif o.status == SENT and was ~= SENT then
+            ns.Print(("%s mailed your %dx %s - check your mailbox!"):format(DisplayName(o.by), qty, item)); Ping()
+        elseif o.status == OPEN and was == ACCEPTED then
+            ns.Print(("%s can't do your order (%s) - it's open to everyone again."):format("The crafter", item))
+        end
+        return
+    end
+    if o.status == OPEN and (was == nil or was ~= OPEN) then
+        if Same(o.to, me) then
+            ns.Print(("New craft order for you: %s wants %dx %s. Type /anvil orders"):format(DisplayName(o.from), qty, item)); Ping()
+        elseif o.to == "" and MyCrafter(o.recipe, o.prof) then
+            ns.Print(("New guild order you can craft: %s wants %dx %s. Type /anvil orders"):format(DisplayName(o.from), qty, item)); Ping()
+        end
+    elseif o.status == CANCELLED and Same(o.by, me) and was and ACTIVE[was] then
+        ns.Print(("%s cancelled the order for %s."):format(DisplayName(o.from), item))
+    end
+end
+
+ns.handlers.O = function(sender, id, from, to, recipe, qty, status, by, updated, prof, note)
+    updated, qty = tonumber(updated), tonumber(qty)
+    if not id or id == "" or #id > 16 or not from or from == "" or not recipe or recipe == "" then return end
+    if not updated or not qty or not KNOWN[status] then return end
+    to, by = to or "", by or ""
+    local o = Orders()[id]
+    -- Only people involved may speak for an order: who placed it, who takes it, who crafted / was asked.
+    local ok = Same(sender, from) or (by ~= "" and Same(sender, by))
+        or (o and ((o.by ~= "" and Same(sender, o.by)) or (o.to ~= "" and Same(sender, o.to))))
+    if not ok then return end
+    if o then
+        if o.from ~= from and not Same(o.from, from) then return end -- same id, different person: not this order
+        if (o.updated or 0) >= updated then return end             -- we already know something newer
+        -- someone else already took it: a later "accepted" by another crafter doesn't steal it (the buyer may)
+        if status == ACCEPTED and o.status ~= OPEN and o.by ~= "" and not Same(by, o.by) and not Same(sender, from) then return end
+    end
+    local was = o and o.status
+    if not o then
+        o = { id = id, placed = updated }
+        Orders()[id] = o
+    end
+    o.from, o.to, o.by, o.status, o.updated = from, to, by, status, updated
+    o.qty = math.max(1, math.min(MAX_QTY, math.floor(qty)))
+    o.recipe = recipe:sub(1, 1) == "~" and recipe:sub(2) or (tonumber(recipe) or recipe)
+    o.prof, o.note = prof or "", note or ""
+    ns.Log("<- order %s %s (%s x%d) from %s", id, status, tostring(o.recipe), o.qty, sender)
+    if status ~= was then Notify(o, was) end
+    ns.RefreshUISoon()
+end
+
+---------------------------------------------------------------------------
+-- The list for the window
+---------------------------------------------------------------------------
+-- How much an order concerns me: lower = nearer the top.
+local function Rank(o)
+    local me = Me()
+    if #ns.OrderActions(o) > 0 and not (Same(o.from, me) and o.status ~= SENT) then return 1 end -- waiting on me
+    if Same(o.by, me) and ACTIVE[o.status] then return 2 end
+    if Same(o.from, me) and ACTIVE[o.status] then return 3 end
+    if ACTIVE[o.status] then return 4 end
+    return 5
+end
+
+function ns.OrderList()
+    local list = {}
+    local now = Now()
+    for _, o in pairs(Orders()) do
+        if ACTIVE[o.status] or now - (o.updated or 0) < KEEP_CLOSED then
+            list[#list + 1] = { o = o, rank = Rank(o) }
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        return (a.o.updated or 0) > (b.o.updated or 0)
+    end)
+    local out = {}
+    for i, e in ipairs(list) do out[i] = e.o end
+    return out
+end
+
+-- How many orders are waiting for me to do something (for the sidebar badge).
+function ns.OrdersWaiting()
+    local n = 0
+    for _, o in pairs(Orders()) do
+        if ACTIVE[o.status] and Rank(o) == 1 then n = n + 1 end
+    end
+    return n
+end
+
+function ns.OrderStatusText(o)
+    local by = DisplayName(o.by)
+    if o.status == OPEN then
+        return o.to ~= "" and ("Waiting for " .. DisplayName(o.to)) or "Waiting for a crafter"
+    elseif o.status == ACCEPTED then return "Accepted by " .. by
+    elseif o.status == CRAFTED then return "Crafted by " .. by .. " - mailing"
+    elseif o.status == SENT then return "Mailed by " .. by
+    elseif o.status == DONE then return "Received"
+    elseif o.status == CANCELLED then return "Cancelled" end
+    return o.status
+end
+
+---------------------------------------------------------------------------
+-- Bags
+---------------------------------------------------------------------------
+local CC = C_Container
+local NumSlots = (CC and CC.GetContainerNumSlots) or GetContainerNumSlots
+local UseItem = (CC and CC.UseContainerItem) or UseContainerItem
+
+local function SlotItem(bag, slot)
+    if CC and CC.GetContainerItemInfo then
+        local ok, info = pcall(CC.GetContainerItemInfo, bag, slot)
+        if ok and type(info) == "table" then return info.itemID, info.stackCount or 1, info.isLocked end
+        return nil
+    end
+    if GetContainerItemInfo then
+        local _, count, locked, _, _, _, link, _, _, id = GetContainerItemInfo(bag, slot)
+        if not id and type(link) == "string" then id = tonumber(link:match("item:(%d+)")) end
+        return id, count or 1, locked
+    end
+end
+
+local function LastBag() return NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4 end
+
+-- { [itemID] = count in my bags }
+local function BagCounts(ids)
+    local have = {}
+    if not NumSlots then return have end
+    for bag = 0, LastBag() do
+        for slot = 1, (NumSlots(bag) or 0) do
+            local id, count = SlotItem(bag, slot)
+            if id and ids[id] then have[id] = (have[id] or 0) + count end
+        end
+    end
+    return have
+end
+
+-- Stacks to attach so that each item reaches its wanted count (biggest stacks first: fewest attachments).
+local function PickStacks(want)
+    local stacks = {}
+    if not NumSlots then return stacks end
+    for bag = 0, LastBag() do
+        for slot = 1, (NumSlots(bag) or 0) do
+            local id, count, locked = SlotItem(bag, slot)
+            if id and want[id] and not locked then stacks[#stacks + 1] = { bag = bag, slot = slot, id = id, count = count } end
+        end
+    end
+    table.sort(stacks, function(a, b) return a.count > b.count end)
+    local left, out = {}, {}
+    for id, n in pairs(want) do left[id] = n end
+    for _, s in ipairs(stacks) do
+        if left[s.id] > 0 then
+            out[#out + 1] = s
+            left[s.id] = left[s.id] - s.count
+        end
+    end
+    return out
+end
+
+local function ItemName(id)
+    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    local ok, name = pcall(fn or function() end, id)
+    return ok and type(name) == "string" and name or nil
+end
+
+-- What a recipe needs, times how many: { [itemID] = count }, or nil if the game can't tell.
+local function Materials(o)
+    if type(o.recipe) ~= "number" or not (C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic) then return nil end
+    local ok, s = pcall(C_TradeSkillUI.GetRecipeSchematic, o.recipe, false)
+    if not ok or type(s) ~= "table" then return nil end
+    local want, any = {}, false
+    for _, slot in ipairs(s.reagentSlotSchematics or {}) do
+        local r = slot.reagents and slot.reagents[1]
+        local id = r and tonumber(r.itemID)
+        local need = tonumber(slot.quantityRequired) or 1
+        if id then want[id] = (want[id] or 0) + need * (o.qty or 1); any = true end
+    end
+    return any and want or nil
+end
+
+---------------------------------------------------------------------------
+-- The mailbox panel
+---------------------------------------------------------------------------
+local MAIL_TAG = "[Soggy Anvil]"
+local panel, mcPanel
+local pending -- the mail we filled: { id, kind = "item"/"mats", name, at }
+local lastSendTo
+
+local function MailOpen() return MailFrame and MailFrame:IsShown() end
+local function SendTabOpen() return SendMailFrame and SendMailFrame:IsShown() end
+local function MaxAttach() return ATTACHMENTS_MAX_SEND or 12 end
+
+local function AttachedState()
+    local used = 0
+    for i = 1, MaxAttach() do
+        if GetSendMailItemLink and GetSendMailItemLink(i) then used = used + 1 end
+    end
+    return used
+end
+
+local function FillMail(name, subject, want, kind, id, label)
+    -- The Send Mail tab is opened by the player: clicking it from addon code can break the mailbox.
+    if not SendTabOpen() then
+        ns.Print("Open the Send Mail tab first, then click again.")
+        return
+    end
+    if InCombatLockdown and InCombatLockdown() then ns.Print("Not during combat."); return end
+    local to = SendMailNameEditBox and SendMailNameEditBox:GetText() or ""
+    if AttachedState() > 0 and to ~= "" and to:lower() ~= name:lower() then
+        ns.Print(("This mail already has items for %s - send it first, then click again."):format(to))
+        return
+    end
+    if SendMailNameEditBox then SendMailNameEditBox:SetText(name) end
+    if SendMailSubjectEditBox then SendMailSubjectEditBox:SetText(subject) end
+    pending = { id = id, kind = kind, name = name, at = GetTime() }
+    local stacks = want and PickStacks(want) or {}
+    if #stacks == 0 then
+        ns.Print(("Mail to %s is filled in. Nothing for it in your bags - %s"):format(name, label))
+        return
+    end
+    local n, waits = 0, 0
+    local function Finish(full)
+        local msg = ("Attached %d stack%s for %s - check the mail, then press Send."):format(n, n == 1 and "" or "s", name)
+        if full then msg = msg .. " (The mail is full: send it, then click again for the rest.)" end
+        ns.Print(msg)
+    end
+    local function Next()
+        if not MailOpen() or not SendTabOpen() or (InCombatLockdown and InCombatLockdown()) then
+            if n > 0 then Finish() end
+            return
+        end
+        local s = stacks[1]
+        if not s then return Finish() end
+        if AttachedState() >= MaxAttach() then return Finish(true) end
+        if CursorHasItem and CursorHasItem() then
+            waits = waits + 1
+            if waits > 15 then return Finish() end
+            C_Timer.After(0.1, Next)
+            return
+        end
+        table.remove(stacks, 1)
+        local id, _, locked = SlotItem(s.bag, s.slot)
+        if id == s.id and not locked and UseItem then
+            -- like a right-click on the stack with Send Mail open: it goes into the next free attachment slot
+            UseItem(s.bag, s.slot)
+            n = n + 1
+        end
+        C_Timer.After(0.15, Next)
+    end
+    Next()
+end
+
+-- The rows: what I can mail for orders right now.
+local function MailRows()
+    local me = Me()
+    local rows = {}
+    if not me then return rows end
+    for _, o in ipairs(ns.OrderList()) do
+        local item = ns.OrderItemName(o)
+        if Same(o.by, me) and (o.status == ACCEPTED or o.status == CRAFTED) then
+            local product = ns.RecipeProduct(o.recipe)
+            if product then
+                local have = BagCounts({ [product] = true })[product] or 0
+                local text
+                if have >= (o.qty or 1) then
+                    text = ("send %dx %s"):format(o.qty, ItemName(product) or item)
+                elseif have > 0 then
+                    text = ("send %d of %d %s"):format(have, o.qty, ItemName(product) or item)
+                else
+                    text = ("craft %dx %s first"):format(o.qty, item)
+                end
+                rows[#rows + 1] = {
+                    who = o.from, text = text, ready = have > 0,
+                    click = function()
+                        FillMail(ns.FullName(o.from), ("%s %dx %s"):format(MAIL_TAG, o.qty, ItemName(product) or item),
+                            { [product] = o.qty }, "item", o.id, "craft it first.")
+                    end,
+                }
+            end
+        elseif Same(o.from, me) and (o.status == ACCEPTED) and o.by ~= "" and not o.matsSent then
+            local want = Materials(o)
+            if want then
+                local ids = {}
+                for id in pairs(want) do ids[id] = true end
+                local have, kinds, total = BagCounts(ids), 0, 0
+                for id, n in pairs(want) do
+                    if (have[id] or 0) > 0 then kinds = kinds + 1; total = total + math.min(n, have[id]) end
+                end
+                rows[#rows + 1] = {
+                    who = o.by,
+                    text = total > 0 and ("send materials for %s (%d items)"):format(item, total) or ("no materials for %s in your bags"):format(item),
+                    ready = total > 0,
+                    click = function()
+                        FillMail(ns.FullName(o.by), ("%s materials for %dx %s"):format(MAIL_TAG, o.qty, item),
+                            want, "mats", o.id, "they'll use their own materials.")
+                    end,
+                }
+            end
+        end
+    end
+    return rows
+end
+
+-- Mastercraft's "Send materials to an alt" box sits right of the mailbox. We go under it, never over it.
+local function FindMastercraft()
+    if mcPanel then return mcPanel end
+    if not UIParent or not UIParent.GetChildren then return nil end
+    for _, f in ipairs({ UIParent:GetChildren() }) do
+        if type(f) == "table" and rawget(f, "mcCovers") ~= nil and type(rawget(f, "buttons")) == "table" and rawget(f, "title") then
+            mcPanel = f
+            local function Again() if panel and panel:IsShown() and ns.PositionMailPanel then ns.PositionMailPanel() end end
+            f:HookScript("OnShow", Again)
+            f:HookScript("OnHide", Again)
+            return f
+        end
+    end
+end
+
+function ns.PositionMailPanel()
+    if not panel or not MailFrame then return end
+    panel:ClearAllPoints()
+    local mc = FindMastercraft()
+    if mc and mc:IsShown() then
+        panel:SetPoint("TOPLEFT", mc, "BOTTOMLEFT", 0, -6)
+    else
+        local letter = OpenMailFrame and OpenMailFrame:IsShown() and OpenMailFrame or nil
+        panel:SetPoint("TOPLEFT", letter or MailFrame, "TOPRIGHT", 8, -2)
+    end
+end
+
+-- Look and feel: the dark/gold of the main window (UI.lua shares its helpers through ns.Skin).
+local function BuildPanel()
+    local S = ns.Skin
+    local f = CreateFrame("Frame", nil, UIParent)
+    f:SetSize(310, 60)
+    f:SetFrameStrata("MEDIUM")
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    S.Tex(f, "BACKGROUND", S.C.bg):SetAllPoints()
+    S.Border(f, S.C.border)
+    local head = S.Tex(f, "ARTWORK", S.C.header)
+    head:SetPoint("TOPLEFT", 1, -1); head:SetPoint("TOPRIGHT", -1, -1); head:SetHeight(24)
+    f.title = S.Text(f, 12, S.C.gold)
+    f.title:SetPoint("TOPLEFT", 10, -7)
+    f.title:SetText("The Soggy Anvil - craft orders")
+    local close = CreateFrame("Button", nil, f)
+    close:SetSize(18, 18)
+    close:SetPoint("TOPRIGHT", -5, -4)
+    close.x = S.Text(close, 13, S.C.muted, "CENTER")
+    close.x:SetPoint("CENTER")
+    close.x:SetText("x")
+    close:SetScript("OnClick", function() f:Hide(); f.closedByUser = true end)
+    close:SetScript("OnEnter", function(self) self.x:SetTextColor(1, 0.4, 0.4) end)
+    close:SetScript("OnLeave", function(self) self.x:SetTextColor(S.C.muted[1], S.C.muted[2], S.C.muted[3]) end)
+    f.hint = S.Text(f, 10, S.C.muted)
+    f.hint:SetPoint("BOTTOMLEFT", 10, 7)
+    f.hint:SetText("Open Send Mail, then click a row")
+    f.buttons = {}
+    MailFrame:HookScript("OnHide", function() f:Hide() end)
+    if OpenMailFrame and OpenMailFrame.HookScript then
+        OpenMailFrame:HookScript("OnShow", function() if f:IsShown() then ns.PositionMailPanel() end end)
+        OpenMailFrame:HookScript("OnHide", function() if f:IsShown() then ns.PositionMailPanel() end end)
+    end
+    return f
+end
+
+local function RowButton(parent, i)
+    local S = ns.Skin
+    local b = CreateFrame("Button", nil, parent)
+    b:SetHeight(24)
+    b:SetPoint("TOPLEFT", 8, -30 - (i - 1) * 28)
+    b:SetPoint("TOPRIGHT", -8, -30 - (i - 1) * 28)
+    b.bg = S.Tex(b, "BACKGROUND", { 0.13, 0.10, 0.07, 1 })
+    b.bg:SetAllPoints()
+    S.Border(b, S.C.border)
+    b.label = S.Text(b, 11, S.C.text)
+    b.label:SetPoint("LEFT", 8, 0)
+    b.label:SetPoint("RIGHT", -20, 0)
+    b.arrow = S.Text(b, 12, S.C.gold, "RIGHT")
+    b.arrow:SetPoint("RIGHT", -8, 0)
+    b.arrow:SetText(">")
+    b:SetScript("OnEnter", function(self)
+        self.bg:SetColorTexture(0.20, 0.15, 0.09, 1)
+        self:SetBorderColor(S.C.gold[1], S.C.gold[2], S.C.gold[3])
+    end)
+    b:SetScript("OnLeave", function(self)
+        self.bg:SetColorTexture(0.13, 0.10, 0.07, 1)
+        self:SetBorderColor(S.C.border[1], S.C.border[2], S.C.border[3])
+    end)
+    b:SetScript("OnClick", function(self) if self.click then self.click() end end)
+    return b
+end
+
+function ns.RefreshMailPanel()
+    if not MailOpen() or not ns.Skin or not ns.DB or not ns.DB() then
+        if panel then panel:Hide() end
+        return
+    end
+    local rows = MailRows()
+    if #rows == 0 then
+        if panel then panel:Hide() end
+        return
+    end
+    panel = panel or BuildPanel()
+    if panel.closedByUser then return end
+    for i, r in ipairs(rows) do
+        local b = panel.buttons[i] or RowButton(panel, i)
+        panel.buttons[i] = b
+        local name = "|cffffc75c" .. DisplayName(r.who) .. "|r"
+        b.label:SetText(name .. "  |cff998a75-|r  " .. (r.ready and r.text or ("|cff998a75" .. r.text .. "|r")))
+        b.click = r.click
+        b:Show()
+    end
+    for i = #rows + 1, #panel.buttons do panel.buttons[i]:Hide() end
+    panel:SetHeight(30 + #rows * 28 + 22)
+    ns.PositionMailPanel()
+    panel:Show()
+end
+
+---------------------------------------------------------------------------
+-- Events
+---------------------------------------------------------------------------
+local ev = CreateFrame("Frame")
+ev:RegisterEvent("MAIL_SHOW")
+ev:RegisterEvent("MAIL_CLOSED")
+ev:RegisterEvent("MAIL_SEND_SUCCESS")
+ev:RegisterEvent("BAG_UPDATE_DELAYED")
+ev:SetScript("OnEvent", function(_, event)
+    if event == "MAIL_SHOW" then
+        if panel then panel.closedByUser = nil end
+        -- a moment later, so Mastercraft's box (if any) is placed first; again in case it shows up late
+        C_Timer.After(0.4, ns.RefreshMailPanel)
+        C_Timer.After(1.5, function() if panel and panel:IsShown() then ns.PositionMailPanel() end end)
+    elseif event == "MAIL_CLOSED" then
+        if panel then panel:Hide() end
+        pending = nil
+    elseif event == "MAIL_SEND_SUCCESS" then
+        local p = pending
+        pending = nil
+        if not p or GetTime() - p.at > 600 then return end
+        if lastSendTo and lastSendTo:lower() ~= p.name:lower() then return end -- that mail went to someone else
+        local o = Orders()[p.id]
+        if not o then return end
+        if p.kind == "item" and ACTIVE[o.status] and o.status ~= SENT then
+            ns.SetOrderStatus(p.id, SENT, true)
+            ns.Print(("Order marked as mailed - %s will be told."):format(DisplayName(o.from)))
+        elseif p.kind == "mats" then
+            o.matsSent = true
+            ns.Print("Materials mailed.")
+        end
+        ns.Debounce("mailpanel", 0.5, ns.RefreshMailPanel)
+    elseif event == "BAG_UPDATE_DELAYED" then
+        if panel and panel:IsShown() then ns.Debounce("mailpanel", 0.5, ns.RefreshMailPanel) end
+    end
+end)
+
+-- Remember who the last mail was sent to, so only the mail we filled marks an order as mailed.
+if type(SendMail) == "function" and hooksecurefunc then
+    hooksecurefunc("SendMail", function(to) if type(to) == "string" then lastSendTo = to end end)
+end

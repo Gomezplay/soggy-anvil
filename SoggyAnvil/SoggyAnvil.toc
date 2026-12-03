@@ -2,10 +2,11 @@
 ## Title: The Soggy Anvil
 ## Notes: Murloc Bath Water's crafting directory - share your recipes and see who in the guild can craft what. Mrglglgl!
 ## Author: Murloc Bath Water
-## Version: 1.3.0
+## Version: 1.4.0
 ## SavedVariables: SoggyAnvilDB
 ## IconTexture: Interface\Icons\Trade_BlackSmithing
 
 Core.lua
+Orders.lua
 UI.lua
 Minimap.lua

@@ -16,12 +16,18 @@ Share which profession recipes you know with your guild, and look up who can cra
   - Type in the search box: a recipe name, a person, or a profession.
   - Sidebar: switch between Recipes and Members, or pick a profession.
   - Hover a recipe to see everyone who can craft it.
-  - Click a recipe to whisper an online crafter; Shift-click to link it in chat.
+  - Click a recipe to whisper an online crafter (the item is linked); Shift-click to link it in chat.
   - In Members, click someone to see all their recipes. Click the name tag (or Backspace) to see everyone again.
+- **Order a craft:** right-click a recipe, pick how many, the crafter (or anyone who can make it) and a note.
+  - Crafters get a message and see it in the **Orders** tab: Accept, then Crafted.
+  - At the mailbox, a small panel (under Mastercraft's box, if you use it) lists what to mail. Open the Send Mail tab, click a row:
+    the name, subject and the right items are filled in. Press Send and the order is marked as mailed.
+  - You're told at each step; click **Got it** when it arrives.
 
 ## Commands
 - `/anvil` - open/close the window
 - `/anvil search <text>` - open and search
+- `/anvil orders` - open the Orders tab
 - `/anvil sync` - ask guildmates for fresh data
 - `/anvil clear` - forget all guildmates' data (keeps yours)
 - `/anvil minimap` - show/hide the minimap button
@@ -46,6 +52,7 @@ Want to add something? Go for it - it's MIT licensed.
 SoggyAnvil/
   SoggyAnvil.toc   addon info + file load order (## Interface: 16001 = WoW Forever)
   Core.lua         saving your recipes, guild sync over the hidden addon channel, slash commands
+  Orders.lua       craft orders (sync + the mailbox panel)
   UI.lua           the main window (sidebar, search, list, tooltips)
   Minimap.lua      the minimap button
 ```
@@ -62,4 +69,4 @@ If guildmates can't see each other's recipes:
    `World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables\SoggyAnvil.lua`.
    It has a log of the last 500 sync events (what was sent, received, and why).
 
-Idea list: reagents in tooltips, a button on the profession window, an "online crafter" alert, crafting request board.
+Idea list: reagents in tooltips, a button on the profession window, an "online crafter" alert.
