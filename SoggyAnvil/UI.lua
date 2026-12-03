@@ -145,7 +145,9 @@ local SECTION_ICONS = {
     mine = "Interface\\Icons\\INV_Letter_15", guild = "Interface\\Icons\\INV_Misc_Note_02",
     others = "Interface\\Icons\\INV_Misc_GroupNeedMore", history = "Interface\\Icons\\INV_Misc_Book_08",
 }
-local STEPS = { open = 1, accepted = 2, crafted = 3, sent = 4, done = 4 }
+-- progress pips: ordered, accepted, crafted, mailed, received
+local STEPS = { open = 1, accepted = 2, crafted = 3, sent = 4, done = 5 }
+local PIPS = 5
 
 -- "just now", "5m ago", "3h ago", "2d ago"
 local function Ago(t)
@@ -182,13 +184,15 @@ local function ClassOf(key)
     return c and c.class
 end
 
+-- Online: a green dot and the class color. Offline: grey, no dot. (Green alone also means
+-- "uncommon item" and "paid", so the dot is what says "online".)
+local ONLINE_DOT = "|TInterface\\COMMON\\Indicator-Green:0|t"
 local function ColoredName(key)
     local short = ShortName(key)
     if not ns.IsOnline(key) then return "|cff6e665c" .. short .. "|r" end
     local class = ClassOf(key)
     local cc = class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[class]
-    if cc and cc.colorStr then return "|c" .. cc.colorStr .. short .. "|r" end
-    return "|cff40ff40" .. short .. "|r"
+    return ONLINE_DOT .. "|c" .. (cc and cc.colorStr or "ff40ff40") .. short .. "|r"
 end
 
 local function SortCrafters(a, b)
@@ -328,6 +332,12 @@ local function BuildOrderEntries(q)
             end
         end
     end
+end
+
+-- Does anyone besides my own characters have this stock item?
+local function OthersHold(s)
+    for _, h in ipairs(s.holders) do if not ns.IsMine(h.key) then return true end end
+    return false
 end
 
 local function AnyOnline(holders)
@@ -484,7 +494,7 @@ local function FitRow(row)
     total = total - 40 - 10 -- icon + gaps on the left, margin on the right
     row.name:SetWidth(0); row.sub:SetWidth(0) -- 0 = unconstrained, so they measure their full text
     local subW = math.min(TextWidth(row.sub), 150)
-    if subW > 0 and entriesMode == "orders" then subW = math.max(subW, 66) end -- room for the progress pips
+    if subW > 0 and entriesMode == "orders" then subW = math.max(subW, PIPS * 15) end -- room for the progress pips
     local rightKeep = math.min(TextWidth(row.right), 160)
     local nameW = math.min(TextWidth(row.name) + 4, total - subW - 16 - rightKeep)
     row.name:SetWidth(math.max(80, nameW))
@@ -506,6 +516,12 @@ local function ShowActions(row, acts)
         end
     end
     if last then row.right:SetPoint("RIGHT", last, "LEFT", -8, 0) end
+    row.nActs = math.min(#acts, #row.acts)
+end
+
+-- Rows with hoverActs show their buttons only while the mouse is over them.
+local function SetActsShown(row, on)
+    for k = 1, row.nActs or 0 do row.acts[k]:SetShown(on) end
 end
 
 local function Muted(s) return "|c" .. MUTED_HEX .. s .. "|r" end
@@ -553,6 +569,7 @@ local function UpdateRows()
         else
             row.stripe:SetShown((i + offset) % 2 == 0)
             for _, b in ipairs(row.acts) do b:Hide() end
+            row.nActs, row.hoverActs = 0, nil
             row.right:SetPoint("LEFT", row.sub, "RIGHT", 8, 0)
             row.right:SetPoint("RIGHT", -10, 0)
             row.right:SetJustifyH("RIGHT")
@@ -577,11 +594,11 @@ local function UpdateRows()
                 local itemName = ns.OrderItemName(o)
                 row.name:SetText(("%s|cffffc75c%dx|r %s"):format(prefix, o.qty or 1,
                     InRarity(itemName, ProductOf(o.recipe, ns.IsMatsOrder(o)), itemName)))
-                -- status word + a 4-step progress bar under it (ordered, accepted, crafted, mailed)
+                -- status word + a 5-step progress bar under it (raised to make room, only when there is one)
                 local st = ORDER_STATUS[o.status] or { o.status, MUTED_HEX }
                 row.sub:SetText("|c" .. st[2] .. st[1] .. "|r")
-                row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 4)
                 local step = STEPS[o.status]
+                row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, step and 4 or 0)
                 for k, pip in ipairs(row.pips) do
                     if step then
                         if k <= step then pip:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], 0.9)
@@ -626,7 +643,8 @@ local function UpdateRows()
                 row.icon.icon:SetTexture(ns.ItemIcon(s.id) or DEFAULT_ICON)
                 row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
                 row.name:SetText(InRarity(s.name, s.id))
-                row.sub:SetText(("|cffffc75c%d|r in the guild"):format(s.total))
+                -- the total only adds something when several people have it
+                row.sub:SetText(#s.holders > 1 and ("|cffffc75c%d|r in the guild"):format(s.total) or "")
                 local names = {}
                 for j = 1, math.min(3, #s.holders) do
                     names[j] = ColoredName(s.holders[j].key) .. Muted(" " .. s.holders[j].n)
@@ -634,8 +652,12 @@ local function UpdateRows()
                 local txt = table.concat(names, Muted(",") .. " ")
                 if #s.holders > 3 then txt = txt .. "  " .. Muted("+" .. (#s.holders - 3)) end
                 row.right:SetText(txt)
-                local entry = e
-                ShowActions(row, { { "Request", function() ns.OpenStockRequest(entry) end } })
+                -- nothing to ask for when only my own characters have it; the button shows on hover
+                if OthersHold(s) then
+                    local entry = e
+                    ShowActions(row, { { "Request", function() ns.OpenStockRequest(entry) end } })
+                    row.hoverActs = true
+                end
             elseif entriesMode == "events" then
                 local ev = e.event
                 local me = ns.MyKey()
@@ -738,7 +760,8 @@ local function UpdateRows()
                     row.right:SetText(table.concat(parts, "    "))
                 end
             end
-            FitRow(row)
+            FitRow(row) -- (measured with the buttons shown, so the text doesn't move when they appear)
+            if row.hoverActs and not row:IsMouseOver() then SetActsShown(row, false) end
             row:Show()
         end
     end
@@ -830,6 +853,7 @@ local function RowOnEnter(self)
     end
     self.hover:Show()
     self.accent:Show()
+    if self.hoverActs then SetActsShown(self, true) end
     local e = self.entry
     if not e or self.entryMode ~= mode then return end
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -991,6 +1015,8 @@ local function RowOnLeave(self)
     self.hover:Hide()
     self.accent:Hide()
     GameTooltip:Hide()
+    -- moving onto the row's own button also "leaves" the row: keep the button then
+    if self.hoverActs and not self:IsMouseOver() then SetActsShown(self, false) end
 end
 
 local function RowOnClick(self, button)
@@ -1003,7 +1029,11 @@ local function RowOnClick(self, button)
     end
     if not e or e.header or self.entryMode ~= mode then return end
     if mode == "stock" then
-        if button == "RightButton" then ns.OpenStockRequest(e); return end
+        if button == "RightButton" then
+            if OthersHold(e.stock) then ns.OpenStockRequest(e)
+            else ns.Print("Only your own characters have " .. e.stock.name .. ".") end
+            return
+        end
         for _, h in ipairs(e.stock.holders) do
             if not ns.IsMine(h.key) and ns.IsOnline(h.key) then
                 local link = ns.ItemLink and ns.ItemLink(e.stock.id) or e.stock.name
@@ -1096,15 +1126,18 @@ end
 -- Sidebar
 ---------------------------------------------------------------------------
 local NAV_H = 24
-local function NavButton(parent, icon, label)
+local LIST_H = 20 -- the professions / order sections list is tighter, so more fit
+local profOffset = 0 -- that list scrolls with the mouse wheel when it doesn't fit
+local function NavButton(parent, icon, label, h)
+    h = h or NAV_H
     local b = CreateFrame("Button", nil, parent)
-    b:SetSize(SIDEBAR_W - 16, NAV_H)
+    b:SetSize(SIDEBAR_W - 16, h)
     b.sel = Tex(b, "BACKGROUND", C.selected); b.sel:SetAllPoints(); b.sel:Hide()
     b.hov = Tex(b, "BACKGROUND", C.hover, 1); b.hov:SetAllPoints(); b.hov:Hide()
     b.bar = Tex(b, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 1 })
     b.bar:SetPoint("TOPLEFT"); b.bar:SetPoint("BOTTOMLEFT"); b.bar:SetWidth(2); b.bar:Hide()
     b.icon = b:CreateTexture(nil, "ARTWORK")
-    b.icon:SetSize(18, 18)
+    b.icon:SetSize(h - 6, h - 6)
     b.icon:SetPoint("LEFT", 10, 0)
     b.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
     b.icon:SetTexture(icon)
@@ -1138,19 +1171,21 @@ local function SectionLabel(parent, text)
     line:SetHeight(1)
     line:SetPoint("LEFT", fs, "RIGHT", 6, 0)
     line:SetPoint("RIGHT", parent, "RIGHT", -10, 0)
+    fs.line = line -- hide it along with the label
     return fs
 end
 
-local sidebar, profLabel
+local sidebar, profLabel, profMore
 local function UpdateSidebar()
     for key, b in pairs(navButtons) do b:SetSelected(mode == key) end
     local waiting = ns.OrdersWaiting and ns.OrdersWaiting() or 0
     navButtons.orders.count:SetText(waiting > 0 and ("|cffff7f3f" .. waiting .. "|r") or "")
 
     local items
-    profLabel:Show()
-    if mode == "stock" or mode == "events" or mode == "wishes" or mode == "help" then
-        profLabel:Hide()
+    local noList = mode == "stock" or mode == "events" or mode == "wishes" or mode == "help"
+    profLabel:SetShown(not noList)
+    profLabel.line:SetShown(not noList)
+    if noList then
         items = {}
     elseif mode == "orders" then
         profLabel:SetText("ORDERS")
@@ -1161,7 +1196,7 @@ local function UpdateSidebar()
             total = total + n
             local count = n > 0 and tostring(n) or ""
             if sec.key == "action" and n > 0 then count = "|cffff7f3f" .. n .. "|r" end
-            items[#items + 1] = { section = sec.key, label = sec.title, icon = SECTION_ICONS[sec.key], count = count }
+            items[#items + 1] = { section = sec.key, label = sec.short or sec.title, icon = SECTION_ICONS[sec.key], count = count }
         end
         table.insert(items, 1, { section = nil, label = "All orders", icon = "Interface\\Icons\\INV_Misc_Note_01", count = total > 0 and tostring(total) or "" })
     else
@@ -1174,14 +1209,17 @@ local function UpdateSidebar()
         end
     end
 
-    local maxButtons = 10
-    for i = 1, math.max(#items, #profButtons) do
-        local item = items[i]
+    -- as many rows as fit under the label; the rest scroll (mouse wheel over the sidebar)
+    local room = (profLabel:GetBottom() or 0) - (sidebar:GetBottom() or 0) - 22
+    local maxButtons = room > 0 and math.floor(room / LIST_H) or 10
+    profOffset = math.max(0, math.min(profOffset, #items - maxButtons))
+    for i = 1, math.max(maxButtons, #profButtons) do
+        local item = i <= maxButtons and items[i + profOffset]
         local b = profButtons[i]
-        if item and i <= maxButtons then
+        if item then
             if not b then
-                b = NavButton(sidebar, DEFAULT_ICON, "")
-                b:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", -2, -6 - (i - 1) * NAV_H)
+                b = NavButton(sidebar, DEFAULT_ICON, "", LIST_H)
+                b:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", -2, -6 - (i - 1) * LIST_H)
                 b:SetScript("OnClick", function(self)
                     if mode == "orders" then orderFilter = self.section else profFilter = self.prof end
                     ResetScroll()
@@ -1199,15 +1237,27 @@ local function UpdateSidebar()
             b:Hide()
         end
     end
+    local above, below = profOffset, math.max(0, #items - profOffset - maxButtons)
+    profMore:SetText(below > 0 and Muted(("+%d more - scroll down"):format(below))
+        or above > 0 and Muted(("+%d more - scroll up"):format(above)) or "")
+    profMore:ClearAllPoints()
+    profMore:SetPoint("TOPLEFT", profLabel, "BOTTOMLEFT", 8, -10 - math.min(#items, maxButtons) * LIST_H)
 
-    local members = #ns.VisibleChars()
-    local recipes = 0
-    for _, v in ipairs(ns.VisibleChars()) do
-        for _, p in pairs(v.c.profs) do recipes = recipes + #(p.recipes or {}) end
+    -- the same count as the Recipes list: each recipe once, however many people know it
+    local chars = ns.VisibleChars()
+    local seen, recipes = {}, 0
+    for _, v in ipairs(chars) do
+        for prof, p in pairs(v.c.profs) do
+            for _, tok in ipairs(p.recipes or {}) do
+                local k = prof .. "\1" .. ns.TokenKey(tok)
+                if not seen[k] then seen[k] = true; recipes = recipes + 1 end
+            end
+        end
     end
     local peers = #ns.ActivePeers()
     subtitle:SetText((ns.guild and ("<" .. ns.guild .. ">") or "No guild")
-        .. ("   |c%s%d members sharing  -  %d recipes  -  %d online with the addon|r"):format(MUTED_HEX, members, recipes, peers))
+        .. ("   |c%s%d members sharing  -  %d recipes  -  %d other%s online with the addon|r"):format(
+            MUTED_HEX, #chars, recipes, peers, peers == 1 and "" or "s"))
 end
 
 ---------------------------------------------------------------------------
@@ -1320,6 +1370,12 @@ local function CreateUI()
 
     profLabel = SectionLabel(sidebar, "PROFESSIONS")
     profLabel:SetPoint("TOPLEFT", last, "BOTTOMLEFT", 2, -14)
+    profMore = Text(sidebar, 10, C.muted)
+    sidebar:EnableMouseWheel(true)
+    sidebar:SetScript("OnMouseWheel", function(_, delta)
+        profOffset = math.max(0, profOffset - delta)
+        UpdateSidebar() -- clamps the offset to the list
+    end)
 
     -- content: search + online toggle
     local contentLeft = SIDEBAR_W + 16
@@ -1446,12 +1502,12 @@ local function CreateUI()
         row.right:SetPoint("LEFT", row.sub, "RIGHT", 8, 0)
         row.right:SetPoint("RIGHT", -10, 0)
 
-        -- order progress: 4 small bars under the status word (Orders view only)
+        -- order progress: small bars under the status word (Orders view only)
         row.pips = {}
-        for k = 1, 4 do
+        for k = 1, PIPS do
             local pip = row:CreateTexture(nil, "ARTWORK")
-            pip:SetSize(14, 3)
-            pip:SetPoint("TOPLEFT", row.sub, "BOTTOMLEFT", (k - 1) * 17, -3)
+            pip:SetSize(12, 3)
+            pip:SetPoint("TOPLEFT", row.sub, "BOTTOMLEFT", (k - 1) * 15, -3)
             pip:Hide()
             row.pips[k] = pip
         end
@@ -1462,6 +1518,9 @@ local function CreateUI()
             local b = FlatButton(row, 58, 20, "")
             b.label:SetFont(FONT, 11, "")
             b:HookScript("OnClick", function(btn) if btn.run then btn.run() end end)
+            b:HookScript("OnLeave", function()
+                if row.hoverActs and not row:IsMouseOver() then SetActsShown(row, false) end
+            end)
             b:Hide()
             row.acts[k] = b
         end
@@ -1560,6 +1619,8 @@ function ns.RefreshUI()
     local q = (searchBox:GetText() or ""):lower():match("^%s*(.-)%s*$")
 
     entriesMode = mode
+    -- only these lists can be cut down to who's online
+    onlineToggle:SetShown(mode == "recipes" or mode == "members" or mode == "stock")
     if memberFilter and (mode ~= "recipes" or not ns.DB().chars[memberFilter]) then memberFilter = nil end
     if memberFilter then
         memberChip.label:SetText(ShortName(memberFilter))

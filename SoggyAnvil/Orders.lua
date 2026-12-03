@@ -426,12 +426,13 @@ end
 
 -- The Orders tab, in sections. filter: nil (everything) or one section's key.
 local SECTIONS = {
+    -- short = the sidebar's label (it has no room for the whole title)
     { key = "action", title = "Waiting on you" },
-    { key = "queue", title = "Your crafting queue" },
+    { key = "queue", title = "Your crafting queue", short = "Your queue" },
     { key = "mine", title = "Your orders" },
-    { key = "guild", title = "Open guild orders" },
-    { key = "others", title = "In progress in the guild" },
-    { key = "history", title = "Finished (last 3 days)" },
+    { key = "guild", title = "Open guild orders", short = "Guild orders" },
+    { key = "others", title = "In progress in the guild", short = "In progress" },
+    { key = "history", title = "Finished (last 3 days)", short = "Finished" },
 }
 ns.ORDER_SECTIONS = SECTIONS
 
@@ -440,7 +441,7 @@ local function SectionOf(o, me)
     if not ACTIVE[o.status] then return "history" end
     if mine and o.status == SENT then return "action" end                  -- arrived? click Got it
     if not mine and o.status == OPEN and Same(o.to, me) then return "action" end -- asked of you by name
-    if crafting then return "queue" end
+    if crafting and o.status ~= SENT then return "queue" end -- mailed: your part is done
     if mine then return "mine" end
     if o.status == OPEN and o.to == "" then return "guild" end
     return "others"
@@ -475,7 +476,7 @@ function ns.OrderSections()
     table.sort(by.history, NewestFirst)
     local out = {}
     for _, sec in ipairs(SECTIONS) do
-        out[#out + 1] = { key = sec.key, title = sec.title, orders = by[sec.key], canDo = canDo }
+        out[#out + 1] = { key = sec.key, title = sec.title, short = sec.short, orders = by[sec.key], canDo = canDo }
     end
     return out
 end
