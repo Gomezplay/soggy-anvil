@@ -389,6 +389,8 @@ local HELP = {
         { "/anvil need 20 <item>", "ask the guild for materials (shift-click the item)",
           "Anyone can accept it and mail it to you. You can also right-click an item in the Stock tab." },
         { "Accept, Crafted, Mailed", "the crafter's steps; the buyer clicks Got it when it arrives" },
+        { "Done", "close an order that was handed over another way, like a trade",
+          "Buyer or crafter can click it once someone has taken the order. Finished orders stay in the list for 24 hours, then clear." },
         { "Paid", "mark an order as paid (the crafter can click Unpaid to undo)",
           "If the order has a price, the mailbox panel has a \"pay\" row that fills in the gold. Sending it marks the order paid." },
         { "The mailbox panel", "open Send Mail and click a row: name, subject and items are filled in",

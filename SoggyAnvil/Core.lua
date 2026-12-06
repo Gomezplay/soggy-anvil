@@ -4,8 +4,8 @@
 --   Every release gets a new vX.Y.Z number. It lives in one place, "## Version:" in SoggyAnvil.toc,
 --   and the code reads it from there.
 --     X: big changes, or addon messages older versions can't understand
---     Y: new features
---     Z: fixes only
+--     Y: big new features, like a new tab
+--     Z: fixes and small additions, like a new button on an existing list
 --   Bump it in the same change as the code, never ship a change under an old number, and name the
 --   commit "vX.Y.Z: what changed". Guildmates' addons compare versions (see NotePeer) and the footer
 --   shows "vX.Y.Z available" when someone runs a newer one, so a release without a new number never

@@ -12,7 +12,7 @@ local ADDON, ns = ...
 local OPEN, ACCEPTED, CRAFTED, SENT, DONE, CANCELLED = "open", "accepted", "crafted", "sent", "done", "cancelled"
 local ACTIVE = { open = true, accepted = true, crafted = true, sent = true }
 local KNOWN = { open = true, accepted = true, crafted = true, sent = true, done = true, cancelled = true }
-local KEEP_CLOSED = 3 * 86400   -- finished orders are kept (and shown) this long
+local KEEP_CLOSED = 86400       -- finished orders are kept (and shown) this long, then cleared
 local KEEP_ACTIVE = 21 * 86400  -- an order nobody touched for this long is dropped
 local MAX_QTY, NOTE_MAX = 200, 60
 local MAX_ACTIVE = 25 -- open orders one person may have at a time
@@ -264,6 +264,10 @@ function ns.OrderActions(o)
             acts[#acts + 1] = { "Mailed", SENT }
         end
     end
+    -- handed over some other way (traded in person...): either side can close it into the Finished list
+    if (mine or crafting) and o.by ~= "" and ACTIVE[o.status] and not (mine and o.status == SENT) then
+        acts[#acts + 1] = { "Done", DONE }
+    end
     -- anyone may answer a material request (they may go and get it); recipes need someone who knows them
     if not mine and o.status == OPEN and (o.to == "" or Same(o.to, me)) and (IsMats(o) or MyCrafter(o.recipe, o.prof)) then
         acts[#acts + 1] = { "Accept", ACCEPTED }
@@ -312,6 +316,8 @@ function ns.SetOrderStatus(id, status, quiet)
             ns.Print(("Crafted! Mail it to %s from the mailbox - The Soggy Anvil fills in the mail for you."):format(DisplayName(o.from)))
         elseif status == CANCELLED then
             ns.Print(("Order cancelled: %s."):format(item))
+        elseif status == DONE then
+            ns.Print(("Order done: %s. It's in the Finished list for 24 hours."):format(item))
         end
     end
     ns.RefreshUISoon()
@@ -344,7 +350,13 @@ local function Notify(o, was)
             Toast("Your order is in the mail", ("%dx %s from %s"):format(qty, item, DisplayName(o.by)), o)
         elseif o.status == OPEN and was == ACCEPTED then
             ns.Print(("%s can't do your order (%s) - it's open to everyone again."):format("The crafter", item))
+        elseif o.status == DONE and was and ACTIVE[was] then
+            ns.Print(("%s marked your order for %s as done."):format(DisplayName(o.by), item))
         end
+        return
+    end
+    if o.status == DONE and Same(o.by, me) and was and ACTIVE[was] then
+        ns.Print(("%s marked the order for %s as done."):format(DisplayName(o.from), item))
         return
     end
     if o.status == OPEN and (was == nil or was ~= OPEN) then
@@ -446,7 +458,7 @@ local SECTIONS = {
     { key = "mine", title = "Your orders" },
     { key = "guild", title = "Open guild orders", short = "Guild orders" },
     { key = "others", title = "In progress in the guild", short = "In progress" },
-    { key = "history", title = "Finished (last 3 days)", short = "Finished" },
+    { key = "history", title = "Finished (last 24 hours)", short = "Finished" },
 }
 ns.ORDER_SECTIONS = SECTIONS
 
@@ -526,7 +538,7 @@ function ns.OrderStatusText(o)
         return "Accepted by " .. by
     elseif o.status == CRAFTED then return "Crafted by " .. by .. " - mailing"
     elseif o.status == SENT then return "Mailed by " .. by
-    elseif o.status == DONE then return "Received"
+    elseif o.status == DONE then return "Done"
     elseif o.status == CANCELLED then return "Cancelled" end
     return o.status
 end

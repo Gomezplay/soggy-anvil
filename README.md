@@ -60,6 +60,9 @@ Right-click a recipe, then pick how many, the crafter (or "anyone") and a note.
 | 4. Mailed | Crafter | At the mailbox, opens **Send Mail** and clicks the order in the small panel. Name, subject and items are filled in; pressing Send marks it mailed. |
 | 5. Received | Buyer | Clicks **Got it**. |
 
+Traded it in person instead? Once someone has taken the order, either side can click **Done**. Finished orders
+stay in the **Finished** list for 24 hours, then clear.
+
 - Both sides are told at each step, and a progress bar on the order shows how far it is.
 - The **Orders** sidebar filters by: waiting on you, your crafting queue, your orders, open guild orders, finished.
 - When you log in you get a short reminder of orders waiting on you, your queue, and upcoming events.
