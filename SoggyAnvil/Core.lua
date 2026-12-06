@@ -1,5 +1,16 @@
 -- The Soggy Anvil: share profession recipes with your guild (made for Murloc Bath Water).
 --
+-- VERSIONING RULE, for every person and AI agent changing this addon:
+--   Every release gets a new vX.Y.Z number. It lives in one place, "## Version:" in SoggyAnvil.toc,
+--   and the code reads it from there.
+--     X: big changes, or addon messages older versions can't understand
+--     Y: new features
+--     Z: fixes only
+--   Bump it in the same change as the code, never ship a change under an old number, and name the
+--   commit "vX.Y.Z: what changed". Guildmates' addons compare versions (see NotePeer) and the footer
+--   shows "vX.Y.Z available" when someone runs a newer one, so a release without a new number never
+--   shows up as an update.
+--
 -- How syncing works (all over the hidden GUILD addon channel, prefix "SoggyAnvil2"):
 --   H^version                          "hello, I run The Soggy Anvil <version>"
 --   R[^n.fingerprint]                  "roll call" - everyone online says hello and announces what they have
@@ -31,8 +42,27 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local VERSION = "1.7.1"
+-- the version comes from the .toc (see the versioning rule at the top)
+local GetMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+local VERSION = GetMeta(ADDON, "Version") or "?"
 ns.VERSION = VERSION
+
+-- Is version a newer than b? Compares number by number, so "1.10.0" beats "1.9.2".
+local function IsNewerVersion(a, b)
+    local x, y = {}, {}
+    for n in tostring(a):gmatch("%d+") do x[#x + 1] = tonumber(n) end
+    for n in tostring(b):gmatch("%d+") do y[#y + 1] = tonumber(n) end
+    for i = 1, math.max(#x, #y) do
+        if (x[i] or 0) ~= (y[i] or 0) then return (x[i] or 0) > (y[i] or 0) end
+    end
+    return false
+end
+
+-- The newest version a guildmate runs, if it's newer than mine (remembered between sessions).
+function ns.NewerVersion()
+    local v = SoggyAnvilDB and SoggyAnvilDB.newestVersion
+    return v and IsNewerVersion(v, VERSION) and v or nil
+end
 
 local PREFIX = "SoggyAnvil2"
 local MAX_MSG = 250
@@ -126,10 +156,11 @@ function ns.RecipeProduct(id)
     return out
 end
 
+-- GetItemInfo on any client (does nothing where there is none); call it through pcall.
+ns.GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo or function() end
+
 local function ItemLink(item)
-    local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-    if not fn then return nil end
-    local ok, _, link = pcall(fn, item)
+    local ok, _, link = pcall(ns.GetItemInfo, item)
     if ok and type(link) == "string" and not IsSecret(link) and link:find("|H", 1, true) then return link end
 end
 ns.ItemLink = ItemLink
@@ -403,7 +434,13 @@ local function Debounce(key, delay, fn)
     end)
 end
 ns.Debounce = Debounce
-ns.GetServerTime = GetServerTime
+
+-- A new id for orders, wishes and events: the time plus a random part, unique in `tbl`.
+function ns.NewId(tbl)
+    local id
+    repeat id = ("%x%04x"):format(GetServerTime(), math.random(0, 65535)) until not tbl[id]
+    return id
+end
 
 local function RefreshUISoon()
     Debounce("ui", 0.3, function() if ns.RefreshUI then ns.RefreshUI() end end)
@@ -474,7 +511,12 @@ end
 function ns.QueueLength() return #ctrlQ + #dataQ end
 ns.QueueCtrl = QueueCtrl
 
-local lastWasCtrl = false
+-- Bulk data (shared stock) waits behind control messages, like recipe lists do.
+function ns.QueueData(msg)
+    for _, item in ipairs(dataQ) do if item.msg == msg then return end end
+    dataQ[#dataQ + 1] = { msg = msg }
+end
+
 local function ProcessQueue()
     if not IsInGuild() then
         if #ctrlQ + #dataQ > 0 then
@@ -1092,6 +1134,10 @@ local function NotePeer(name, version)
     p.seen = GetTime()
     if version then p.version = version end
     p.version = p.version or "1.1"
+    if DB and IsNewerVersion(p.version, DB.newestVersion or VERSION) then
+        DB.newestVersion = p.version
+        RefreshUISoon()
+    end
     if isNew then
         ns.Log("Heard %s (Soggy Anvil %s)", name, p.version)
         RefreshUISoon()

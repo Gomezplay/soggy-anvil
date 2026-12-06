@@ -12,15 +12,7 @@
 -- timestamp wins, so a lost message is caught up within ~10 minutes.
 local ADDON, ns = ...
 
-local function Now() return (ns.GetServerTime and ns.GetServerTime()) or time() end
-local function Me() return ns.MyKey and ns.MyKey() end
-local function Data() return ns.DB and ns.DB() end
-local function Same(a, b) return ns.SameChar(a, b) end
-local function NewId(tbl)
-    local id
-    repeat id = ("%x%04x"):format(Now(), math.random(0, 65535)) until not tbl[id]
-    return id
-end
+local Now, Me, Data, Same, NewId = GetServerTime, ns.MyKey, ns.DB, ns.SameChar, ns.NewId
 local function Table(name)
     local db = Data()
     if not db then return {} end
@@ -51,11 +43,12 @@ local ATTUNEMENTS = {
 }
 ns.ATTUNEMENTS = ATTUNEMENTS
 
-local function QuestDone(q)
+local function QuestDone(q) -- also used by Quests.lua
     local fn = (C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted) or IsQuestFlaggedCompleted
     local ok, r = pcall(fn or function() end, q)
     return ok and r == true
 end
+ns.QuestFlagged = QuestDone
 
 local function CheckAttunements()
     local me = Me()
@@ -157,24 +150,6 @@ end
 ---------------------------------------------------------------------------
 local bankOpen = false
 
-local function ScanBags(bags)
-    local t = {}
-    if not ns.NumSlots then return t end
-    for _, bag in ipairs(bags) do
-        for slot = 1, (ns.NumSlots(bag) or 0) do
-            local id, count, _, bound = ns.SlotItem(bag, slot)
-            if id and not bound then t[id] = (t[id] or 0) + (count or 1) end
-        end
-    end
-    return t
-end
-
-local function BagList()
-    local t = {}
-    for b = 0, ns.LastBag() do t[#t + 1] = b end
-    return t
-end
-
 local function BankList()
     local t = { BANK_CONTAINER or -1 }
     for i = 1, (NUM_BANKBAGSLOTS or 7) do t[#t + 1] = ns.LastBag() + i end
@@ -190,8 +165,8 @@ local function ScanStock()
     local me = Me()
     if not me or not Sharing(me) then return end
     local c = ns.GetChar(me, true)
-    c.stockBags = ScanBags(BagList())
-    if bankOpen then c.stockBank = ScanBags(BankList()) end
+    c.stockBags = ns.CountItems(nil, nil, true)
+    if bankOpen then c.stockBank = ns.CountItems(BankList(), nil, true) end
     local items = {}
     for _, src in ipairs({ c.stockBags, c.stockBank or {} }) do
         for id, n in pairs(src) do items[id] = (items[id] or 0) + n end
@@ -247,7 +222,7 @@ local function SendStock(char)
     end
     chunks[#chunks + 1] = table.concat(cur, ",")
     for i, chunk in ipairs(chunks) do
-        ns.QueueCtrl(("K^%s^%d^%d^%d^%s"):format(char, s.ts, i, #chunks, chunk))
+        ns.QueueData(("K^%s^%d^%d^%d^%s"):format(char, s.ts, i, #chunks, chunk))
     end
     ns.Log("Sending %s's stock: %d items in %d parts", char, #list, #chunks)
 end
