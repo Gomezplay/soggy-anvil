@@ -43,11 +43,12 @@ local ATTUNEMENTS = {
 }
 ns.ATTUNEMENTS = ATTUNEMENTS
 
-local function QuestDone(q)
+local function QuestDone(q) -- also used by Quests.lua
     local fn = (C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted) or IsQuestFlaggedCompleted
     local ok, r = pcall(fn or function() end, q)
     return ok and r == true
 end
+ns.QuestFlagged = QuestDone
 
 local function CheckAttunements()
     local me = Me()

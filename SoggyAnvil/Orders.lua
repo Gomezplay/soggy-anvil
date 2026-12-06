@@ -104,6 +104,20 @@ local function HaveCount(id)
 end
 ns.HaveCount = HaveCount
 
+-- Auction price of one item in copper, from Auctionator or TSM if one is installed; nil if unknown.
+-- ponytail: no price addon = no prices; scan the auction house ourselves if guildmates ask for it.
+local function ItemPrice(id)
+    local A = Auctionator and Auctionator.API and Auctionator.API.v1
+    if A and A.GetAuctionPriceByItemID then
+        local ok, p = pcall(A.GetAuctionPriceByItemID, "SoggyAnvil", id)
+        if ok and type(p) == "number" and p > 0 then return p end
+    end
+    if TSM_API and TSM_API.GetCustomPriceValue then
+        local ok, p = pcall(TSM_API.GetCustomPriceValue, "DBMarket", "i:" .. id)
+        if ok and type(p) == "number" and p > 0 then return p end
+    end
+end
+
 function ns.OrderItemName(o)
     if type(o.recipe) == "number" then
         if IsMats(o) then return ItemName(o.recipe) or ("Item #" .. o.recipe) end
@@ -597,18 +611,23 @@ local function Materials(o)
     return any and want or nil
 end
 
--- For tooltips: { { id = itemID, need = n, have = n, name = text }, ... } or nil.
+-- For tooltips: { { id = itemID, need = n, have = n (bags + bank), bags = n, bank = n,
+-- price = copper for `need` or nil, name = text }, ... } or nil.
 function ns.RecipeMaterials(recipe, qty)
     local want = Materials({ recipe = recipe, qty = qty or 1 })
     if not want then return nil end
     local ids = {}
     for id in pairs(want) do ids[id] = true end
-    local have = BagCounts(ids)
+    local bags = BagCounts(ids)
     local out = {}
     for id, n in pairs(want) do
         local name = ItemName(id)
         if not name and C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
-        out[#out + 1] = { id = id, need = n, have = have[id] or 0, name = name or ("Item #" .. id) }
+        local inBags = bags[id] or 0
+        local have = math.max(inBags, HaveCount(id)) -- HaveCount adds the bank
+        local each = ItemPrice(id)
+        out[#out + 1] = { id = id, need = n, have = have, bags = inBags, bank = have - inBags,
+            price = each and each * n, name = name or ("Item #" .. id) }
     end
     table.sort(out, function(a, b) return a.name < b.name end)
     return out

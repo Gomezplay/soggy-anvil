@@ -1,5 +1,16 @@
 -- The Soggy Anvil: share profession recipes with your guild (made for Murloc Bath Water).
 --
+-- VERSIONING RULE, for every person and AI agent changing this addon:
+--   Every release gets a new vX.Y.Z number. It lives in one place, "## Version:" in SoggyAnvil.toc,
+--   and the code reads it from there.
+--     X: big changes, or addon messages older versions can't understand
+--     Y: new features
+--     Z: fixes only
+--   Bump it in the same change as the code, never ship a change under an old number, and name the
+--   commit "vX.Y.Z: what changed". Guildmates' addons compare versions (see NotePeer) and the footer
+--   shows "vX.Y.Z available" when someone runs a newer one, so a release without a new number never
+--   shows up as an update.
+--
 -- How syncing works (all over the hidden GUILD addon channel, prefix "SoggyAnvil2"):
 --   H^version                          "hello, I run The Soggy Anvil <version>"
 --   R                                  "roll call" - everyone online says hello and announces what they have
@@ -21,8 +32,27 @@
 local ADDON, ns = ...
 _G.SoggyAnvil = ns
 
-local VERSION = "1.7.1"
+-- the version comes from the .toc (see the versioning rule at the top)
+local GetMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+local VERSION = GetMeta(ADDON, "Version") or "?"
 ns.VERSION = VERSION
+
+-- Is version a newer than b? Compares number by number, so "1.10.0" beats "1.9.2".
+local function IsNewerVersion(a, b)
+    local x, y = {}, {}
+    for n in tostring(a):gmatch("%d+") do x[#x + 1] = tonumber(n) end
+    for n in tostring(b):gmatch("%d+") do y[#y + 1] = tonumber(n) end
+    for i = 1, math.max(#x, #y) do
+        if (x[i] or 0) ~= (y[i] or 0) then return (x[i] or 0) > (y[i] or 0) end
+    end
+    return false
+end
+
+-- The newest version a guildmate runs, if it's newer than mine (remembered between sessions).
+function ns.NewerVersion()
+    local v = SoggyAnvilDB and SoggyAnvilDB.newestVersion
+    return v and IsNewerVersion(v, VERSION) and v or nil
+end
 
 local PREFIX = "SoggyAnvil2"
 local MAX_MSG = 250
@@ -982,6 +1012,10 @@ local function NotePeer(name, version)
     p.seen = GetTime()
     if version then p.version = version end
     p.version = p.version or "1.1"
+    if DB and IsNewerVersion(p.version, DB.newestVersion or VERSION) then
+        DB.newestVersion = p.version
+        RefreshUISoon()
+    end
     if isNew then
         ns.Log("Heard %s (Soggy Anvil %s)", name, p.version)
         RefreshUISoon()
