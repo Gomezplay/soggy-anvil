@@ -13,15 +13,25 @@
 --
 -- How syncing works (all over the hidden GUILD addon channel, prefix "SoggyAnvil2"):
 --   H^version                          "hello, I run The Soggy Anvil <version>"
---   R                                  "roll call" - everyone online says hello and announces what they have
---   V^char^prof^ts^skill^max           "I have data for char/prof, last changed at ts"
+--   R[^n.fingerprint]                  "roll call" - everyone online says hello and announces what they have
+--                                      (n.fingerprint: how many recipe lists I have, plus a hash of them)
+--   V^char^prof^ts^skill^max[^r]       "I have data for char/prof, last changed at ts"
 --   Q^char^prof[^ts^1,4,7]             "please send char/prof" - or only the listed parts of version ts
---   D^char^prof^ts^skill^max^i^n^ids   one chunk (i of n) of the recipe list
+--   D^char^prof^ts^skill^max^i^n^ids[^r]  one chunk (i of n) of the recipe list
 --   L^char^prof1,prof2                 the full list of professions that char currently has
 --   O^id^from^to^recipe^qty^status^by^updated^prof^note^placed^paid^price   a craft order (see Orders.lua)
 --   P, G, K, W, E, J, M                profiles, shared stock, wishlist, events and mains/alts (see Guild.lua)
 --   A^char                             "please announce (V) everything you have for char" (sent when an L
 --                                      names a profession we have nothing for - the V was probably lost)
+--
+-- A trailing "^r" on V and D means "I'm passing on someone else's data". When someone sends R,
+-- everyone also announces what they've saved for guildmates who are offline, and answers Q for
+-- them. That way two people who are never online at the same time still get each other's
+-- recipes. Each copy waits a random moment and skips what someone else already sent, so a
+-- newcomer gets about one announcement per character. If the roll call's fingerprint matches
+-- ours, the newcomer already has every list we have and nothing is passed on.
+-- Older versions ignore the "^r" and the fingerprint.
+-- Profession lists (L) and craft orders are only ever sent by their owners.
 --
 -- Recipe IDs are spell IDs sent in base 36 to keep messages short. If an ID can't be
 -- found (some Classic recipes), the recipe name is sent instead, prefixed with "~".
@@ -345,18 +355,22 @@ end
 function ns.MyKey() return myKey end
 function ns.DB() return DB end
 
+-- Whether a saved character belongs to the current guild and should be shown.
+function ns.IsVisible(key, c)
+    c = c or (DB and DB.chars[key])
+    if not c or not ns.guild or c.guild ~= ns.guild or not next(c.profs) then return false end
+    -- Only trust the roster for hiding ex-members if it actually lists offline people.
+    return not ns.rosterHasOffline or ns.RosterOf(key) ~= nil or DB.mine[key] == true
+end
+
 -- Characters that belong to the current guild and should be shown.
 function ns.VisibleChars()
     local out = {}
     if not ns.guild or not DB then return out end
-    -- Only trust the roster for hiding ex-members if it actually lists offline people.
-    local useRoster = ns.rosterHasOffline
     local me = DB.chars[myKey]
     if me then me.guild = ns.guild end
     for key, c in pairs(DB.chars) do
-        if c.guild == ns.guild and next(c.profs) and (not useRoster or ns.RosterOf(key) or DB.mine[key]) then
-            out[#out + 1] = { key = key, c = c }
-        end
+        if ns.IsVisible(key, c) then out[#out + 1] = { key = key, c = c } end
     end
     return out
 end
@@ -368,6 +382,24 @@ function ns.IsOnline(key)
     if p and GetTime() - p.seen < 600 then return true end
     local r = ns.RosterOf(key)
     return r ~= nil and r.online == true
+end
+
+-- Stricter than IsOnline, for deciding whether to pass on someone's data: when the roster
+-- knows the person, it decides (IsOnline still says "online" for 10 minutes after logging off).
+local function OnlineNow(key)
+    if type(key) ~= "string" or key == "" then return false end
+    if key == myKey then return true end
+    local r = ns.RosterOf(key)
+    if r then return r.online == true end
+    return ns.IsOnline(key)
+end
+
+-- True if the player who owns this character is online - on it, or on another character
+-- (players announce their alts themselves).
+function ns.OwnerOnline(key)
+    if OnlineNow(key) then return true end
+    local c = DB and DB.chars[key]
+    return c ~= nil and c.owner ~= nil and OnlineNow(c.owner)
 end
 
 -- Guildmates running the addon that we heard from in the last 15 minutes.
@@ -426,6 +458,12 @@ local sentAt = {}       -- [char^prof] = GetTime() when its last chunk went out
 local tokens, lastRefill = BUCKET_MAX, nil
 local failStreak, holdUntil = 0, 0
 
+-- What we've recently heard others send, so that passing on data doesn't repeat it.
+local seenV = {}       -- [char^prof] = { ts = newest announced, t = GetTime() }
+local seenD = {}       -- [char^prof^ts] = GetTime() when someone last sent a chunk of it
+local lastRollAt = -100 -- when we last got a roll call; a relayed V is skipped only if heard after it
+ns.stats.relayed = 0   -- recipe lists we passed on for offline guildmates
+
 local resultNames
 local function ResultName(code)
     if not resultNames then
@@ -465,9 +503,10 @@ local function ChatLocked()
     end
 end
 
-local function QueueCtrl(msg)
+-- skip (optional): checked when the message's turn comes; if it returns true, the message is dropped.
+local function QueueCtrl(msg, skip)
     for _, item in ipairs(ctrlQ) do if item.msg == msg then return end end
-    ctrlQ[#ctrlQ + 1] = { msg = msg }
+    ctrlQ[#ctrlQ + 1] = { msg = msg, skip = skip }
 end
 
 function ns.QueueLength() return #ctrlQ + #dataQ end
@@ -503,37 +542,46 @@ local function ProcessQueue()
     end
 
     while tokens >= 1 do
-        local q = (#ctrlQ > 0) and ctrlQ or dataQ
+        -- Short messages go first, but take turns with recipe data when both are waiting,
+        -- so a long list of announcements can't hold the data back.
+        local q = (#ctrlQ > 0 and not (lastWasCtrl and #dataQ > 0)) and ctrlQ or dataQ
         local item = q[1]
         if not item then return end
-        local ok, why = RawSend(item.msg)
-        if ok then
+        if item.skip and item.skip() then
             tremove(q, 1)
-            tokens = tokens - 1
-            failStreak = 0
-            ns.stats.sent = ns.stats.sent + 1
-            ns.lastSendError = nil
-            if item.done then
-                queuedData[item.done] = nil
-                sentAt[item.done] = now
-            end
-            ns.Log("-> %s", Describe(item.msg))
+            if item.done then queuedData[item.done] = nil end
+            ns.Log("Skipped, someone else sent it: %s", Describe(item.msg))
         else
-            failStreak = failStreak + 1
-            local wait = math.min(30, 2 ^ failStreak)
-            holdUntil = now + wait
-            ns.stats.failed = ns.stats.failed + 1
-            ns.lastSendError = why
-            item.fails = (item.fails or 0) + 1
-            if item.fails >= 3 and not tostring(why):find("Throttle") then
-                -- the game rejects this one message: skip it so it doesn't block everything behind it
+            local ok, why = RawSend(item.msg)
+            if ok then
+                lastWasCtrl = (q == ctrlQ)
                 tremove(q, 1)
-                if item.done then queuedData[item.done] = nil end
-                ns.Log("Send FAILED (%s) 3 times - skipped: %s", tostring(why), Describe(item.msg))
+                tokens = tokens - 1
+                failStreak = 0
+                ns.stats.sent = ns.stats.sent + 1
+                ns.lastSendError = nil
+                if item.done then
+                    queuedData[item.done] = nil
+                    sentAt[item.done] = now
+                end
+                ns.Log("-> %s", Describe(item.msg))
             else
-                ns.Log("Send FAILED (%s), retrying in %ds: %s", tostring(why), wait, Describe(item.msg))
+                failStreak = failStreak + 1
+                local wait = math.min(30, 2 ^ failStreak)
+                holdUntil = now + wait
+                ns.stats.failed = ns.stats.failed + 1
+                ns.lastSendError = why
+                item.fails = (item.fails or 0) + 1
+                if item.fails >= 3 and not tostring(why):find("Throttle") then
+                    -- the game rejects this one message: skip it so it doesn't block everything behind it
+                    tremove(q, 1)
+                    if item.done then queuedData[item.done] = nil end
+                    ns.Log("Send FAILED (%s) 3 times - skipped: %s", tostring(why), Describe(item.msg))
+                else
+                    ns.Log("Send FAILED (%s), retrying in %ds: %s", tostring(why), wait, Describe(item.msg))
+                end
+                return
             end
-            return
         end
     end
 end
@@ -555,7 +603,9 @@ local function BuildChunks(p)
 end
 
 -- Queue a recipe list for sending. `parts` (optional) = { [index] = true } to resend only those parts.
-local function SendProf(char, prof, parts)
+-- relay = true when it's someone else's list: each chunk is dropped if another guildmate is
+-- already sending the same list (receivers combine chunks from different senders).
+local function SendProf(char, prof, parts, relay)
     local key = char .. "^" .. prof
     if queuedData[key] then return end -- the whole list is already on its way
     local c = DB.chars[char]
@@ -564,15 +614,21 @@ local function SendProf(char, prof, parts)
     if not parts and sentAt[key] and GetTime() - sentAt[key] < 8 then return end -- just sent it to everyone
 
     local head = ("D^%s^%s^%d^%d^%d^"):format(char, prof, p.ts or 0, p.skill or 0, p.max or 0)
+    local tail, skip = "", nil
+    if relay then
+        local tkey = key .. "^" .. (p.ts or 0)
+        tail = "^r"
+        skip = function() return seenD[tkey] ~= nil and GetTime() - seenD[tkey] < 15 end
+    end
     local chunks = BuildChunks(p)
     local total = #chunks
     local items = {}
     for i, chunk in ipairs(chunks) do
         if not parts or parts[i] then
-            local msg = head .. i .. "^" .. total .. "^" .. chunk
+            local msg = head .. i .. "^" .. total .. "^" .. chunk .. tail
             local dup = false
             for _, q in ipairs(dataQ) do if q.msg == msg then dup = true; break end end
-            if not dup then items[#items + 1] = { msg = msg } end
+            if not dup then items[#items + 1] = { msg = msg, skip = skip } end
         end
     end
     if #items == 0 then return end
@@ -581,14 +637,24 @@ local function SendProf(char, prof, parts)
         items[#items].done = key
     end
     for _, item in ipairs(items) do dataQ[#dataQ + 1] = item end
-    ns.Log("Queued %s/%s: %d recipes, %d of %d parts", char, prof, #(p.recipes or {}), #items, total)
+    if relay then ns.stats.relayed = ns.stats.relayed + 1 end
+    ns.Log("Queued %s/%s: %d recipes, %d of %d parts%s", char, prof, #(p.recipes or {}), #items, total,
+        relay and " (passing it on)" or "")
 end
 
-local function Announce(char, prof)
+-- relay = true when announcing someone else's data: dropped if someone already announced
+-- the same (or newer) data since the last roll call.
+local function Announce(char, prof, relay)
     local c = DB.chars[char]
     local p = c and c.profs[prof]
     if not p or not IsInGuild() then return end
-    QueueCtrl(("V^%s^%s^%d^%d^%d"):format(char, prof, p.ts or 0, p.skill or 0, p.max or 0))
+    local msg = ("V^%s^%s^%d^%d^%d"):format(char, prof, p.ts or 0, p.skill or 0, p.max or 0)
+    if not relay then return QueueCtrl(msg) end
+    local key, ts = char .. "^" .. prof, p.ts or 0
+    QueueCtrl(msg .. "^r", function()
+        local s = seenV[key]
+        return s ~= nil and s.ts >= ts and s.t >= lastRollAt
+    end)
 end
 
 local function AnnounceAll()
@@ -612,6 +678,51 @@ local function AnnounceAll()
             for prof in pairs(c.profs) do Announce(char, prof) end
         end
     end
+end
+
+-- A short fingerprint of every recipe list we know: how many, and a hash of who/which/which version.
+-- Two guildmates with the same fingerprint have the same lists, so there's nothing to pass on.
+local function StrHash(str)
+    local h = 0
+    for i = 1, #str do h = (h * 31 + str:byte(i)) % 16777213 end
+    return h
+end
+
+function ns.Fingerprint()
+    local sum, n = 0, 0
+    for _, v in ipairs(ns.VisibleChars()) do
+        for prof, p in pairs(v.c.profs) do
+            sum = (sum + StrHash(v.key .. "^" .. prof .. "^" .. (p.ts or 0))) % 4294967291
+            n = n + 1
+        end
+    end
+    return n .. "." .. EncodeToken(sum)
+end
+
+local function RollCall()
+    return "R^" .. ns.Fingerprint()
+end
+
+-- After a roll call: announce what we've saved for guildmates who are offline right now.
+local function RelayAll()
+    local list = {}
+    for _, v in ipairs(ns.VisibleChars()) do
+        if not DB.mine[v.key] and not ns.OwnerOnline(v.key) then list[#list + 1] = v.key end
+    end
+    if #list == 0 then return end
+    -- Shuffle, so different guildmates start with different characters and skip each other's.
+    for i = #list, 2, -1 do
+        local j = math.random(i)
+        list[i], list[j] = list[j], list[i]
+    end
+    local n = 0
+    for _, char in ipairs(list) do
+        for prof in pairs(DB.chars[char].profs) do
+            Announce(char, prof, true)
+            n = n + 1
+        end
+    end
+    ns.Log("Offering %d recipe lists of %d offline guildmates", n, #list)
 end
 
 ---------------------------------------------------------------------------
@@ -941,8 +1052,8 @@ local function AskNow(key)
     local char = key:match("^([^%^]+)")
     local c = char and DB.chars[char]
     local owner = c and c.owner
-    if owner and not ns.IsOnline(owner) then
-        -- the owner is offline: no point asking now, the heartbeat will bring it later
+    if owner and not ns.IsOnline(owner) and not (w.via and ns.IsOnline(w.via)) then
+        -- the owner is offline and nobody online offered it: the next roll call or heartbeat will
         wanted[key] = nil
         return
     end
@@ -950,7 +1061,7 @@ local function AskNow(key)
     if not missing then
         local seen = seenQ[key]
         if seen and GetTime() - seen < 20 then
-            -- someone else just asked for the whole list; the owner is already sending it to everyone
+            -- someone else just asked for the whole list; it's already on its way to everyone
             w.asked = seen
             return
         end
@@ -967,12 +1078,14 @@ local function AskNow(key)
     end
 end
 
-local function RequestProf(char, prof, ts)
+-- via: who offered it, when someone passed on an offline guildmate's data
+local function RequestProf(char, prof, ts, via)
     local key = char .. "^" .. prof
     local w = wanted[key]
+    if w and via then w.via = via end
     if w and w.ts >= ts and w.asked and GetTime() - w.asked < REQUEST_TIMEOUT then return end
     if not w or w.ts < ts then
-        wanted[key] = { ts = ts, tries = 0 }
+        wanted[key] = { ts = ts, tries = 0, via = via }
     end
     -- Small random delay so that if several people need it, only one asks.
     Debounce("req:" .. key, 1 + math.random() * 3, function() AskNow(key) end)
@@ -1001,6 +1114,15 @@ local function CheckRequests()
     for k, b in pairs(incoming) do
         if now - b.last > 600 then incoming[k] = nil end
     end
+    for k, v in pairs(seenV) do if now - v.t > 600 then seenV[k] = nil end end
+    for k, t in pairs(seenD) do if now - t > 600 then seenD[k] = nil end end
+end
+
+-- True if this character dropped the profession after data from ts was made, so the data is outdated.
+-- (Someone's old copy must not bring a profession back once its owner said it's gone.)
+local function Dropped(c, prof, ts)
+    local d = c and c.dropped and c.dropped[prof]
+    return d ~= nil and ts <= d
 end
 
 local function NotePeer(name, version)
@@ -1030,15 +1152,32 @@ handlers.H = function(sender, version)
     NotePeer(sender, version)
 end
 
-handlers.R = function(sender)
-    if GetTime() - lastRollReply < 20 then return end
-    lastRollReply = GetTime()
-    C_Timer.After(1 + math.random() * 4, AnnounceAll)
+local rollFrom = {}
+handlers.R = function(sender, fingerprint)
+    -- Answer each person at most every 20 seconds (two people logging in close together both get an answer).
+    if rollFrom[sender] and GetTime() - rollFrom[sender] < 20 then return end
+    rollFrom[sender] = GetTime()
+    lastRollAt = GetTime()
+    Debounce("rollreply", 1 + math.random() * 4, function()
+        if GetTime() - lastRollReply >= 3 then
+            lastRollReply = GetTime()
+            AnnounceAll()
+        end
+        if fingerprint and fingerprint == ns.Fingerprint() then
+            ns.Log("%s already has the same recipe lists as me - nothing to pass on", sender)
+        else
+            RelayAll()
+        end
+    end)
 end
 
-handlers.V = function(sender, char, prof, ts, skill, max)
+handlers.V = function(sender, char, prof, ts, skill, max, relayed)
     ts, skill, max = tonumber(ts), tonumber(skill), tonumber(max)
     if not char or char == "" or not prof or prof == "" or not ts or DB.mine[char] then return end
+    relayed = relayed == "r"
+    local key = char .. "^" .. prof
+    local seen = seenV[key]
+    if not seen or ts >= seen.ts then seenV[key] = { ts = ts, t = GetTime() } end
     if char == sender then
         local old = {}
         for k, oc in pairs(DB.chars) do
@@ -1053,9 +1192,12 @@ handlers.V = function(sender, char, prof, ts, skill, max)
     end
     local c = ns.GetChar(char, true)
     c.guild = ns.guild or CurrentGuild() or c.guild
-    c.owner = sender
-    local asked = annAsked[char]
-    if asked and asked.tries > 0 then asked.answered = true end
+    if not relayed then
+        c.owner = sender
+        local asked = annAsked[char]
+        if asked and asked.tries > 0 then asked.answered = true end
+    end
+    if Dropped(c, prof, ts) then return end
     local p = c.profs[prof]
     if p and p.ts and p.ts >= ts then
         if p.ts == ts and skill and max and (p.skill ~= skill or p.max ~= max) then
@@ -1064,7 +1206,7 @@ handlers.V = function(sender, char, prof, ts, skill, max)
         end
         return
     end
-    RequestProf(char, prof, ts)
+    RequestProf(char, prof, ts, relayed and sender or nil)
 end
 
 handlers.Q = function(sender, char, prof, ts, partList)
@@ -1072,6 +1214,21 @@ handlers.Q = function(sender, char, prof, ts, partList)
     local key = char .. "^" .. prof
     if not DB.mine[char] then
         if not partList then seenQ[key] = GetTime() end
+        -- Someone else's character: help out if its owner is offline and our copy is the newest we know of.
+        local c = DB.chars[char]
+        local p = c and c.profs[prof]
+        if not p or not p.ts or ns.OwnerOnline(char) or not ns.IsVisible(char, c) then return end
+        local seen = seenV[key]
+        if seen and seen.ts > p.ts then return end
+        local parts
+        ts = tonumber(ts)
+        if ts and partList and partList ~= "" then
+            if ts ~= p.ts then return end
+            parts = {}
+            for n in partList:gmatch("%d+") do parts[tonumber(n)] = true end
+        end
+        -- Wait a random moment: usually one guildmate sends it, and the others see that and skip.
+        Debounce("relay:" .. key, 1 + math.random() * 2.5, function() SendProf(char, prof, parts, true) end)
         return
     end
     local p = DB.chars[char] and DB.chars[char].profs[prof]
@@ -1159,13 +1316,15 @@ handlers.L = function(sender, char, list)
     end
     if not c then return end
     local changed = false
-    for prof in pairs(c.profs) do
+    for prof, p in pairs(c.profs) do
         local keep = false
         for _, h in ipairs(have) do
             if SameProf(prof, h) then keep = true; break end
         end
         if not keep then
             c.profs[prof] = nil
+            c.dropped = c.dropped or {}
+            c.dropped[prof] = math.max(c.dropped[prof] or 0, p.ts or 0)
             changed = true
             ns.Log("%s no longer has %s - removed", char, prof)
         end
@@ -1173,11 +1332,14 @@ handlers.L = function(sender, char, list)
     if changed then RefreshUISoon() end
 end
 
-handlers.D = function(sender, char, prof, ts, skill, max, idx, total, data)
+handlers.D = function(sender, char, prof, ts, skill, max, idx, total, data, relayed)
     ts, skill, max, idx, total = tonumber(ts), tonumber(skill), tonumber(max), tonumber(idx), tonumber(total)
     if not char or char == "" or not prof or prof == "" or not ts or not idx or not total then return end
     if DB.mine[char] or idx < 1 or total < 1 or idx > total or total > 200 then return end
+    relayed = relayed == "r"
+    seenD[char .. "^" .. prof .. "^" .. ts] = GetTime()
     local c = ns.GetChar(char, true)
+    if Dropped(c, prof, ts) then return end
     local p = c.profs[prof]
     if p and p.ts and p.ts >= ts then return end
 
@@ -1204,11 +1366,12 @@ handlers.D = function(sender, char, prof, ts, skill, max, idx, total, data)
         end
     end
     c.guild = ns.guild or CurrentGuild() or c.guild
-    c.owner, c.updated = sender, GetServerTime()
+    if not relayed then c.owner = sender end
+    c.updated = GetServerTime()
     c.profs[prof] = { ts = ts, skill = skill, max = max, recipes = recipes }
     local w = wanted[char .. "^" .. prof]
     if w and w.ts <= ts then wanted[char .. "^" .. prof] = nil end
-    ns.Log("Received %s/%s: %d recipes from %s", char, prof, #recipes, sender)
+    ns.Log("Received %s/%s: %d recipes from %s%s", char, prof, #recipes, sender, relayed and " (passed on)" or "")
     NoteArrived(char, prof, #recipes)
     RefreshUISoon()
 end
@@ -1302,7 +1465,7 @@ function ns.Sync()
         return
     end
     lastRollReply = GetTime() -- our own roll call answers itself
-    QueueCtrl("R")
+    QueueCtrl(RollCall())
     AnnounceAll()
     ns.Log("Sync: roll call sent")
 end
@@ -1331,7 +1494,7 @@ function Startup()
     C_Timer.After(45 + math.random() * 15, function()
         if #ns.ActivePeers() == 0 and IsInGuild() then
             ns.Log("No answer yet - roll call again")
-            QueueCtrl("R")
+            QueueCtrl(RollCall())
         end
     end)
 end
@@ -1449,6 +1612,9 @@ local function PrintStatus()
     ns.Print(("Version %s - you are %s in <%s>"):format(VERSION, tostring(myKey), tostring(ns.guild)))
     ns.Print(("Guild link: %s. Sent %d, failed %d, received %d, own echo %s, waiting to send %d")
         :format(stateText, ns.stats.sent, ns.stats.failed, ns.stats.received, Ago(ns.lastEcho), ns.QueueLength()))
+    if ns.stats.relayed > 0 then
+        ns.Print(("Passed on %d recipe lists for offline guildmates this session."):format(ns.stats.relayed))
+    end
     local peers = ns.ActivePeers()
     if #peers == 0 then
         ns.Print("Guildmates with the addon heard: none yet")
