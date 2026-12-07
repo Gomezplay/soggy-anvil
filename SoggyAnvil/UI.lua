@@ -6,9 +6,11 @@ local ADDON, ns = ...
 ---------------------------------------------------------------------------
 -- Look & layout
 ---------------------------------------------------------------------------
-local W, H = 920, 530
+local W, H = 920, 530           -- default size; drag the bottom-right corner to resize (saved in SoggyAnvilDB.ui)
+local MIN_W, MIN_H = 760, 400
 local HEADER_H, SIDEBAR_W = 52, 186
-local ROW_H, ROWS = 28, 14
+local ROW_H, ROWS, MAX_ROWS = 28, 14, 40 -- ROWS = how many fit the current height (see Relayout)
+local FOOTER_H = 32
 local LIST_TOP = HEADER_H + 54
 local FONT = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
 
@@ -291,7 +293,9 @@ local function BuildMemberEntries(q)
             end
             table.sort(profs)
             if #profs > 0 then
-                local ok = Matches(q, ShortName(v.key), table.concat(ns.AttunedNames and ns.AttunedNames(v.c) or {}, " "))
+                local main = ns.MainOf(v.key)
+                local ok = Matches(q, ShortName(v.key), main and ShortName(main),
+                    table.concat(ns.AttunedNames and ns.AttunedNames(v.c) or {}, " "))
                 if not ok then
                     for _, prof in ipairs(profs) do
                         if prof:lower():find(q, 1, true) then ok = true; break end
@@ -374,15 +378,23 @@ local HELP = {
         { "/anvil", "open or close this window", "The anvil button on the minimap does the same. Drag it to move it." },
         { "/anvil search <text>", "open the window and search for a recipe, member or profession" },
         { "/anvil help", "this page" },
+        { "Resize the window", "drag the bottom-right corner (double-click it for the default size)" },
     } },
     { "Recipes and members", {
         { "Click a recipe", "whisper someone online who can craft it (the item is linked)" },
         { "Right-click a recipe", "order it: how many, from whom, a note and a price" },
         { "Shift-click a recipe", "link it in chat" },
         { "Hover a recipe", "who can craft it, their cooldowns, the materials you have (bags and bank) and what they cost" },
+        { "Hover any item", "bags, chat links, auction house: \"Guild crafters\" lists who can make it, online first" },
         { "Members: click someone", "show all their recipes (Backspace or the name tag to go back)" },
         { "Members: search Onyxia", "lists who is attuned (Molten Core, BWL, Naxxramas, keys...)",
           "Attunements are detected automatically. Hover a member to see theirs." },
+        { "/anvil main", "make this character your main; your other characters show as its alts",
+          "Until you do, the first character you log in with is the main. Each alt is linked once it has logged in. "
+            .. "Searching a main's name in Members lists their alts too." },
+        { "Hover a recipe: missing materials", "shows who has them in shared stock" },
+        { "Cooldown ready", "you're told in chat when a transmute or Mooncloth on any of your characters is ready",
+          "Once per cooldown. It needs the profession window opened after using it, so the addon knows the time." },
     } },
     { "Orders", {
         { "/anvil orders", "open the Orders tab: waiting on you, your queue, your orders, guild orders" },
@@ -405,14 +417,20 @@ local HELP = {
     { "Events", {
         { "/anvil event fri 20:00 Molten Core", "post an event (today, tomorrow, mon..sun or 2026-12-05)",
           "Leave the day out for today (or tomorrow if that time has passed). Everyone signs up in the Events tab." },
+        { "/anvil event weekly fri 20:00 MC", "a weekly event: next week's is posted when this one starts",
+          "It's posted by the organizer's addon, so they need to log in. \"Stop weekly\" on the event ends the series." },
         { "Tank, Heal, DPS, Can't", "sign up in the Events tab (click another role to change)",
-          "You get a reminder 15 minutes before. The organizer can Cancel the event." },
+          "You get a reminder 15 minutes before, with any consumables you're short on. The organizer can Cancel the event." },
+        { "Raid events", "titles with MC, Ony, BWL or Naxx show who isn't attuned, and your consumables",
+          "Hover the event. Attunements come from each member's saved data; anyone without it isn't listed." },
         { "/anvil events", "open the Events tab" },
     } },
     { "Wishlist", {
         { "/anvil wish <recipe>", "ask for someone in the guild to learn a recipe",
           "The Wishlist tab shows \"known by ...\" as soon as someone sharing recipes has it." },
         { "/anvil wish", "open the Wishlist tab" },
+        { "Nobody in the guild knows", "important raid recipes nobody has shared, at the bottom of the Wishlist",
+          "Click Wish on one to put it on the wishlist." },
     } },
     { "Quests", {
         { "Quests tab", "daily, weekly and other time-gated quests, whether you've done them, and when they reset",
@@ -466,6 +484,15 @@ local function BuildWishEntries(q)
     for _, x in ipairs(ns.WishList and ns.WishList() or {}) do
         if Matches(q, x.w.text, ns.OrderName(x.w.from)) then entries[#entries + 1] = { wish = x.w, learned = x.learned } end
     end
+    -- important recipes nobody in the guild knows (Guild.lua's list)
+    local gaps = {}
+    for _, name in ipairs(ns.GapList and ns.GapList() or {}) do
+        if Matches(q, name) then gaps[#gaps + 1] = { gap = name } end
+    end
+    if #gaps > 0 then
+        entries[#entries + 1] = { header = "Nobody in the guild knows", key = "gaps", count = #gaps }
+        for _, e in ipairs(gaps) do entries[#entries + 1] = e end
+    end
 end
 
 -- Identity of a row, so a refresh can keep the same row at the top of the list.
@@ -476,6 +503,7 @@ local function EntryId(e)
     if e.stock then return "s:" .. e.stock.id end
     if e.event then return "e:" .. e.event.id end
     if e.wish then return "w:" .. e.wish.id end
+    if e.gap then return "g:" .. e.gap end
     if e.help then return "?:" .. e.help[1] end
     if e.quest then return "q:" .. e.quest.key end
     if e.crafters then return "r:" .. e.prof .. "\1" .. tostring(e.name) end
@@ -695,10 +723,13 @@ local function UpdateRows()
                 row.sub:SetText(started and Muted("started " .. date("%H:%M", ev.when)) or ("|cffffc75c" .. date("%a %d %b %H:%M", ev.when) .. "|r"))
                 local roster = ns.EventRoster(ev)
                 local mine = ev.signups[me]
+                if ev.weekly then row.sub:SetText(row.sub:GetText() .. Muted("  weekly")) end
                 local parts = {
                     ("%d tank  %d heal  %d dps"):format(#roster.tank, #roster.heal, #roster.dps),
-                    mine and ("you: |cff5fd35f" .. ns.ROLE_NAMES[mine.role] .. "|r") or (not cancelled and "|cffffc75cnot signed up|r" or nil),
                 }
+                local unattuned = ns.NotAttuned(ev)
+                if #unattuned > 0 and not cancelled then parts[#parts + 1] = ("|cffff7f3f%d not attuned|r"):format(#unattuned) end
+                parts[#parts + 1] = mine and ("you: |cff5fd35f" .. ns.ROLE_NAMES[mine.role] .. "|r") or (not cancelled and "|cffffc75cnot signed up|r" or nil)
                 row.right:SetText(table.concat(parts, Muted("  -  ")))
                 local acts = {}
                 if not cancelled and not started then
@@ -713,9 +744,19 @@ local function UpdateRows()
                     if organizer then
                         local id = ev.id
                         acts[#acts + 1] = { "Cancel", function() ns.CancelEvent(id) end }
+                        if ev.weekly then acts[#acts + 1] = { "Stop weekly", function() ns.StopWeekly(id) end } end
                     end
                 end
                 ShowActions(row, acts)
+            elseif entriesMode == "wishes" and e.gap then
+                row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_QuestionMark")
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText(Muted(e.gap))
+                row.sub:SetText("")
+                row.right:SetText(Muted("nobody knows it"))
+                local name = e.gap
+                ShowActions(row, { { "Wish", function() ns.AddWish(name) end } })
+                row.hoverActs = true
             elseif entriesMode == "wishes" then
                 local w = e.wish
                 row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_Book_11")
@@ -794,6 +835,8 @@ local function UpdateRows()
                 row.name:SetText(ColoredName(e.key))
                 local peer = ns.PeerOf(e.key)
                 local sub = ns.IsOnline(e.key) and "|cff5fd35fOnline|r" or "Offline"
+                local main = ns.MainOf(e.key)
+                if main then sub = sub .. Muted("  alt of ") .. ColoredName(main) end
                 if e.key == ns.MyKey() then
                     sub = sub .. "  |c" .. MUTED_HEX .. "(you)|r"
                 elseif peer then
@@ -885,6 +928,68 @@ else
     end
 end
 
+-- "Who can craft this" on every item tooltip (bags, chat links, auction house...).
+-- The index maps item ID and lower-case recipe name to the guildmates who know it; matching by name
+-- too covers clients that can't tell what a recipe makes. Core clears it whenever data changes.
+local craftIndex
+function ns.ClearCraftIndex() craftIndex = nil end
+
+local function CraftIndex()
+    if craftIndex then return craftIndex end
+    local idx = {}
+    local function add(k, key)
+        if not k then return end
+        idx[k] = idx[k] or {}
+        idx[k][key] = true
+    end
+    for _, v in ipairs(ns.VisibleChars()) do
+        for _, p in pairs(v.c.profs) do
+            for _, tok in ipairs(p.recipes or {}) do
+                if type(tok) == "number" then
+                    add(ns.RecipeProduct(tok), v.key)
+                    local n = ns.SpellName(tok)
+                    add(n and n:lower(), v.key)
+                elseif type(tok) == "string" then
+                    add(tok:lower(), v.key)
+                end
+            end
+        end
+    end
+    if ns.guild then craftIndex = idx end -- before the guild is known the list is empty: don't keep it
+    return idx
+end
+
+local MAX_TIP_CRAFTERS = 6
+local function AddCrafters(tooltip)
+    if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then return end -- not the comparison tooltips
+    if tooltip == GameTooltip and tipExtra and tooltip:GetOwner() == tipOwner then return end -- our rows list them already
+    local ok, name, link = pcall(tooltip.GetItem, tooltip)
+    if not ok or type(link) ~= "string" then return end
+    local ok2, id = pcall(string.match, link, "item:(%d+)")
+    local ok3, lname = pcall(string.lower, name or "")
+    local idx = CraftIndex()
+    local seen, keys = {}, {}
+    for _, set in ipairs({ ok2 and idx[tonumber(id)] or {}, ok3 and idx[lname] or {} }) do
+        for key in pairs(set) do
+            if not seen[key] then seen[key] = true; keys[#keys + 1] = key end
+        end
+    end
+    if #keys == 0 then return end
+    table.sort(keys, SortCrafters)
+    local names = {}
+    for i = 1, math.min(#keys, MAX_TIP_CRAFTERS) do names[i] = ColoredName(keys[i]) end
+    local more = #keys > MAX_TIP_CRAFTERS and ("  |c%s+%d more|r"):format(MUTED_HEX, #keys - MAX_TIP_CRAFTERS) or ""
+    tooltip:AddLine("|cffffc75cGuild crafters:|r " .. table.concat(names, ", ") .. more, 1, 1, 1, true)
+end
+
+if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType then
+    TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, AddCrafters)
+else
+    for _, tt in ipairs({ GameTooltip, ItemRefTooltip }) do
+        if tt and tt:HasScript("OnTooltipSetItem") then tt:HookScript("OnTooltipSetItem", AddCrafters) end
+    end
+end
+
 -- The game's tooltip for `link` ("spell:123", "item:456") with our lines under it: extra(tooltip) adds them.
 -- Without a link (or if the game doesn't know it) the tooltip is `title` plus our lines.
 local function LinkTooltip(owner, link, title, extra)
@@ -967,6 +1072,28 @@ local function RowOnEnter(self)
                 GameTooltip:AddLine(table.concat(names, ", "), 1, 1, 1, true)
             end
         end
+        local unattuned, raid = ns.NotAttuned(ev)
+        if #unattuned > 0 then
+            local names = {}
+            for j, key in ipairs(unattuned) do names[j] = ColoredName(key) end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(("Not attuned to %s (%d)"):format(raid.name, #unattuned), 1, 0.5, 0.25)
+            GameTooltip:AddLine(table.concat(names, ", "), 1, 1, 1, true)
+        end
+        local consumes = ns.ConsumeCheck(raid and raid.key)
+        if consumes then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Your consumables (have / suggested):", C.gold[1], C.gold[2], C.gold[3])
+            for _, x in ipairs(consumes) do
+                local enough = x.have >= x.need
+                GameTooltip:AddDoubleLine("  " .. x.name, ("%d / %d"):format(x.have, x.need),
+                    1, 1, 1, enough and 0.37 or 1, enough and 0.83 or 0.45, enough and 0.37 or 0.45)
+            end
+        end
+        if ev.weekly then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Weekly: next week's is posted when this one starts.", 0.8, 0.8, 0.8, true)
+        end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Click: whisper the organizer", 0.6, 0.6, 0.6)
         GameTooltip:Show()
@@ -1010,6 +1137,13 @@ local function RowOnEnter(self)
         end
         GameTooltip:Show()
         return
+    elseif mode == "wishes" and e.gap then
+        GameTooltip:SetText(e.gap, 1, 1, 1)
+        GameTooltip:AddLine("A recipe raiding guilds usually want, and nobody here has shared it.", 0.8, 0.8, 0.8, true)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Wish: put it on the wishlist", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+        return
     elseif mode == "wishes" then
         GameTooltip:SetText(e.wish.text, 1, 1, 1)
         GameTooltip:AddDoubleLine("Wished by", ns.OrderName(e.wish.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
@@ -1034,7 +1168,9 @@ local function RowOnEnter(self)
             local right = p and ((p.skill or 0) .. "/" .. (p.max or 0)) or ""
             local cd = c and c.cds and c.cds[e.id or e.name]
             if cd then right = ns.CooldownText(cd) .. "   " .. right end
-            GameTooltip:AddDoubleLine("  " .. ColoredName(key), right, 1, 1, 1, 0.7, 0.7, 0.7)
+            local main = ns.MainOf(key)
+            local alt = main and (Muted(" (alt of ") .. ColoredName(main) .. Muted(")")) or ""
+            GameTooltip:AddDoubleLine("  " .. ColoredName(key) .. alt, right, 1, 1, 1, 0.7, 0.7, 0.7)
         end
         local mats = e.id and ns.RecipeMaterials and ns.RecipeMaterials(e.id, 1)
         if mats and #mats > 0 then
@@ -1050,6 +1186,11 @@ local function RowOnEnter(self)
                 if m.price then right = right .. Muted("  " .. ns.MoneyText(m.price)) end
                 GameTooltip:AddDoubleLine("  " .. m.name, right,
                     1, 1, 1, enough and 0.37 or 0.7, enough and 0.83 or 0.7, enough and 0.37 or 0.7)
+                if not enough then
+                    local holders, names = ns.StockHolders(m.id), {}
+                    for j = 1, math.min(3, #holders) do names[j] = ColoredName(holders[j].key) .. Muted(" " .. holders[j].n) end
+                    if #names > 0 then GameTooltip:AddLine("      " .. Muted("in guild stock: ") .. table.concat(names, Muted(", "))) end
+                end
             end
             if priced > 0 then
                 GameTooltip:AddDoubleLine("  Cost to craft" .. (priced < #mats and " (some prices unknown)" or ""),
@@ -1077,6 +1218,17 @@ local function RowOnEnter(self)
         if e.noData then
             GameTooltip:AddLine("Has The Soggy Anvil but hasn't shared recipes yet.", 1, 1, 1, true)
             GameTooltip:AddLine("They need to open their profession windows once.", 0.8, 0.8, 0.8, true)
+        end
+        local main = ns.MainOf(e.key)
+        local alts = ns.AltsOf(main or e.key)
+        if main or #alts > 0 then
+            GameTooltip:AddLine(" ")
+            if main then GameTooltip:AddLine("Alt of " .. ColoredName(main), C.gold[1], C.gold[2], C.gold[3]) end
+            local names = {}
+            for _, key in ipairs(alts) do if key ~= e.key then names[#names + 1] = ColoredName(key) end end
+            if #names > 0 then
+                GameTooltip:AddLine((main and "Other alts: " or "Alts: ") .. table.concat(names, ", "), C.gold[1], C.gold[2], C.gold[3], true)
+            end
         end
         local attuned = ns.AttunedNames and ns.AttunedNames(e.c) or {}
         if #attuned > 0 then
@@ -1149,7 +1301,7 @@ local function RowOnClick(self, button)
         if open then open(cmd) end
         return
     elseif mode == "wishes" then
-        if not ns.SameChar(e.wish.from, ns.MyKey()) then OpenWhisper(e.wish.from, ("About %s: "):format(e.wish.text)) end
+        if e.wish and not ns.SameChar(e.wish.from, ns.MyKey()) then OpenWhisper(e.wish.from, ("About %s: "):format(e.wish.text)) end
         return
     end
     if mode == "orders" then
@@ -1359,7 +1511,8 @@ end
 ---------------------------------------------------------------------------
 local function CreateUI()
     frame = CreateFrame("Frame", "SoggyAnvilFrame", UIParent)
-    frame:SetSize(W, H)
+    local saved = ns.DB() and ns.DB().ui
+    frame:SetSize(saved and saved.w or W, saved and saved.h or H)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("HIGH")
     frame:SetToplevel(true)
@@ -1563,14 +1716,14 @@ local function CreateUI()
     local list = CreateFrame("Frame", nil, frame)
     list:SetPoint("TOPLEFT", contentLeft, -LIST_TOP)
     list:SetPoint("TOPRIGHT", -24, -LIST_TOP)
-    list:SetHeight(ROWS * ROW_H)
+    list:SetHeight(ROWS * ROW_H) -- (Relayout sets it from the window height)
     list:EnableMouseWheel(true)
     list:SetScript("OnMouseWheel", function(_, delta)
         offset = offset - delta * 3
         UpdateRows()
     end)
 
-    for i = 1, ROWS do
+    for i = 1, MAX_ROWS do
         local row = CreateFrame("Button", nil, list)
         row:SetHeight(ROW_H)
         row:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
@@ -1609,7 +1762,7 @@ local function CreateUI()
 
         -- row buttons (Accept / Crafted / Tank / ...): each carries what it does in btn.run
         row.acts = {}
-        for k = 1, 4 do
+        for k = 1, 5 do -- an organizer's weekly event needs 5: Tank, Heal, DPS, Cancel, Stop weekly
             local b = FlatButton(row, 58, 20, "")
             b.label:SetFont(FONT, 11, "")
             b:HookScript("OnClick", function(btn) if btn.run then btn.run() end end)
@@ -1652,6 +1805,58 @@ local function CreateUI()
     slider:EnableMouseWheel(true)
     slider:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3; UpdateRows() end)
 
+    -- resizing: as many rows as fit the height; rows stretch with the width
+    local function Relayout()
+        ROWS = math.max(1, math.min(MAX_ROWS, math.floor((frame:GetHeight() - LIST_TOP - FOOTER_H) / ROW_H)))
+        list:SetHeight(ROWS * ROW_H)
+        for i = ROWS + 1, MAX_ROWS do rows[i]:Hide() end
+    end
+    local maxH = LIST_TOP + FOOTER_H + MAX_ROWS * ROW_H
+    frame:SetResizable(true)
+    if frame.SetResizeBounds then
+        frame:SetResizeBounds(MIN_W, MIN_H, 2000, maxH)
+    else
+        frame:SetMinResize(MIN_W, MIN_H)
+        frame:SetMaxResize(2000, maxH)
+    end
+    frame:SetScript("OnSizeChanged", function()
+        Relayout()
+        UpdateRows()
+        ns.Debounce("uiresize", 0.15, ns.RefreshUI) -- the sidebar and the rest, once dragging settles
+    end)
+    Relayout()
+
+    local grip = CreateFrame("Button", nil, frame)
+    grip:SetSize(16, 16)
+    grip:SetPoint("BOTTOMRIGHT", -3, 3)
+    grip:SetFrameLevel(frame:GetFrameLevel() + 10)
+    -- six gold dots in a corner triangle (drawn, not a game texture: those differ between clients)
+    local dots = {}
+    for _, d in ipairs({ { 0, 0 }, { 4, 0 }, { 8, 0 }, { 0, 4 }, { 4, 4 }, { 0, 8 } }) do
+        local t = grip:CreateTexture(nil, "OVERLAY")
+        t:SetSize(2, 2)
+        t:SetPoint("BOTTOMRIGHT", -2 - d[1], 2 + d[2])
+        t:SetColorTexture(C.goldDim[1], C.goldDim[2], C.goldDim[3], 1)
+        t:SetAlpha(0.7)
+        dots[#dots + 1] = t
+    end
+    local function Glow(on) for _, t in ipairs(dots) do t:SetAlpha(on and 1 or 0.7) end end
+    grip:SetScript("OnEnter", function(self)
+        Glow(true)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Drag to resize", 1, 1, 1)
+        GameTooltip:AddLine("Double-click: default size", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+    end)
+    grip:SetScript("OnLeave", function() Glow(false); GameTooltip:Hide() end)
+    grip:SetScript("OnMouseDown", function() GameTooltip:Hide(); frame:StartSizing("BOTTOMRIGHT") end)
+    grip:SetScript("OnMouseUp", function()
+        frame:StopMovingOrSizing()
+        local w, h = frame:GetSize()
+        if ns.DB() then ns.DB().ui = { w = math.floor(w + 0.5), h = math.floor(h + 0.5) } end
+    end)
+    grip:SetScript("OnDoubleClick", function() frame:SetSize(W, H); if ns.DB() then ns.DB().ui = nil end end)
+
     -- footer
     local footLine = Tex(frame, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.4 })
     footLine:SetHeight(1)
@@ -1659,7 +1864,7 @@ local function CreateUI()
     footLine:SetPoint("BOTTOMRIGHT", -16, 30)
 
     versionText = Text(frame, 10, C.muted, "RIGHT")
-    versionText:SetPoint("BOTTOMRIGHT", -16, 11)
+    versionText:SetPoint("BOTTOMRIGHT", -22, 11) -- (clear of the resize grip)
 
     statusText = Text(frame, 10, C.muted)
     statusText:SetPoint("BOTTOMLEFT", contentLeft, 11)
@@ -1748,7 +1953,9 @@ function ns.RefreshUI()
         countText:SetText(("%d events"):format(#entries))
     elseif mode == "wishes" then
         BuildWishEntries(q)
-        countText:SetText(("%d wishes"):format(#entries))
+        local n = 0
+        for _, e in ipairs(entries) do if e.wish then n = n + 1 end end -- not the "nobody knows" rows
+        countText:SetText(("%d wish%s"):format(n, n == 1 and "" or "es"))
     elseif mode == "help" then
         BuildHelpEntries(q)
         countText:SetText("")

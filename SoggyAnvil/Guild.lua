@@ -7,6 +7,7 @@
 --   W^id^from^ts^state^text               a recipe wish: "can someone learn this?" (state open / removed)
 --   E^id^from^ts^when^state^title         a guild event (state open / cancelled), when = unix time
 --   J^id^char^ts^role                     a sign-up for an event: tank, heal, dps or out
+--   M^char^ts^main                        char belongs to the same player as main (char == main: it is the main)
 --
 -- Same rules as orders: whoever owns a thing repeats it on every roll call / heartbeat, and the newest
 -- timestamp wins, so a lost message is caught up within ~10 minutes.
@@ -33,15 +34,48 @@ end
 ---------------------------------------------------------------------------
 -- ponytail: Classic quest / item IDs. WoW Forever may differ: if an attuned character shows as not attuned,
 -- fix the IDs here. Any finished quest or any item in bags/bank counts, and once seen it stays.
+-- `words`: an event whose title has one of them is for that raid (see EventRaid).
 local ATTUNEMENTS = {
-    { key = "mc", name = "Molten Core", quests = { 7848 } },
-    { key = "ony", name = "Onyxia", quests = { 6502, 6602 }, items = { 16309 } },
-    { key = "bwl", name = "Blackwing Lair", quests = { 7761 } },
-    { key = "naxx", name = "Naxxramas", quests = { 9121, 9122, 9123 } },
-    { key = "ubrs", name = "UBRS key", items = { 12344 } },
-    { key = "scholo", name = "Scholo key", items = { 13704 } },
+    { key = "mc", name = "Molten Core", quests = { 7848 }, words = { "mc", "molten" } },
+    { key = "ony", name = "Onyxia", quests = { 6502, 6602 }, items = { 16309 }, words = { "ony", "onyxia" } },
+    { key = "bwl", name = "Blackwing Lair", quests = { 7761 }, words = { "bwl", "blackwing" } },
+    { key = "naxx", name = "Naxxramas", quests = { 9121, 9122, 9123 }, words = { "naxx", "naxxramas" } },
+    { key = "ubrs", name = "UBRS key", items = { 12344 }, words = { "ubrs", "upper blackrock" } },
+    { key = "scholo", name = "Scholo key", items = { 13704 }, words = { "scholo", "scholomance" } },
 }
 ns.ATTUNEMENTS = ATTUNEMENTS
+
+-- The raid an event is for, from its title ("Fri MC", "Onyxia 20:00"): an ATTUNEMENTS entry, or nil.
+function ns.EventRaid(title)
+    local t = " " .. tostring(title or ""):lower() .. " "
+    for _, a in ipairs(ATTUNEMENTS) do
+        for _, w in ipairs(a.words) do
+            if t:find("%f[%w]" .. w:gsub(" ", "%%s+") .. "%f[%W]") then return a end
+        end
+    end
+end
+
+-- Consumables worth bringing, per raid: { itemID, suggested count }.
+-- ponytail: Classic item IDs and a guess at amounts; change them to suit the guild.
+local CONSUMES = {
+    mc = { { 13457, 5 }, { 13446, 5 }, { 13444, 5 }, { 5634, 1 } },   -- Greater Fire Protection, Major Healing, Major Mana, Free Action
+    ony = { { 13457, 2 }, { 13446, 5 }, { 13444, 5 } },
+    bwl = { { 13457, 3 }, { 13446, 5 }, { 13444, 5 }, { 5634, 1 } },
+    naxx = { { 13456, 5 }, { 13458, 3 }, { 13459, 3 }, { 13446, 5 }, { 13444, 5 } }, -- Frost, Nature, Shadow Protection
+}
+
+-- My consumables for a raid: { { id, name, need, have }, ... } or nil if the raid has no list.
+function ns.ConsumeCheck(raidKey)
+    local list = raidKey and CONSUMES[raidKey]
+    if not list then return nil end
+    local out = {}
+    for _, x in ipairs(list) do
+        local name = ns.ItemName(x[1])
+        if not name and C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, x[1]) end
+        out[#out + 1] = { id = x[1], name = name or ("Item #" .. x[1]), need = x[2], have = ns.HaveCount(x[1]) }
+    end
+    return out
+end
 
 local function QuestDone(q) -- also used by Quests.lua
     local fn = (C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted) or IsQuestFlaggedCompleted
@@ -74,6 +108,23 @@ function ns.AttunedNames(c)
         if c and c.attune and c.attune[a.key] then out[#out + 1] = a.name end
     end
     return out
+end
+
+-- People signed up for an event (not "can't come") whose saved data says they lack its attunement.
+-- Anyone we have no profile for is left out rather than guessed at.
+function ns.NotAttuned(ev)
+    local a = ev and ns.EventRaid(ev.title)
+    local out = {}
+    if not a then return out, nil end
+    local db = Data()
+    for char, s in pairs(ev.signups or {}) do
+        local c = db and db.chars[char]
+        if s.role ~= "out" and c and (c.profileTs or db.mine[char]) and not (c.attune and c.attune[a.key]) then
+            out[#out + 1] = char
+        end
+    end
+    table.sort(out)
+    return out, a
 end
 
 -- "ready" or "1d 3h" for a cooldown time from c.cds
@@ -291,6 +342,77 @@ function ns.StockList()
     return out
 end
 
+-- Who else has an item in shared stock (my alts included), most first: { { key, n }, ... }
+function ns.StockHolders(id)
+    local db, me, out = Data(), Me(), {}
+    if not db or not ns.guild then return out end
+    for key, c in pairs(db.chars) do
+        local n = c.stock and c.stock.items[id]
+        if n and key ~= me and c.guild == ns.guild then out[#out + 1] = { key = key, n = n } end
+    end
+    table.sort(out, function(a, b) return a.n > b.n end)
+    return out
+end
+
+---------------------------------------------------------------------------
+-- Mains and alts: each character, while it's logged in, says which character on its account is the main
+-- (/anvil main picks it; until then the first character to log in with this version is). Only a
+-- character can speak for itself, so nobody can claim someone else's characters as their alts;
+-- an alt shows up linked once it has logged in. Kept per character as c.main.
+---------------------------------------------------------------------------
+local function MainMsg(char) return ("M^%s^%d^%s"):format(char, Data().mainTs or 0, Data().main) end
+
+local function ApplyMain()
+    local db = Data()
+    for char in pairs(db.mine) do
+        local c = db.chars[char]
+        if c then c.main = (char ~= db.main) and db.main or nil end
+    end
+end
+
+local function AnnounceMains()
+    local db, me = Data(), Me()
+    if not db.main then db.main, db.mainTs = me, Now() end
+    ApplyMain()
+    ns.QueueCtrl(MainMsg(me))
+end
+
+function ns.SetMain()
+    local db, me = Data(), Me()
+    if not db or not me then return end
+    db.main, db.mainTs = me, math.max(Now(), (db.mainTs or 0) + 1)
+    ApplyMain()
+    if IsInGuild() then AnnounceMains() end
+    ns.Print(("%s is now your main. Your other characters show as its alts."):format(me))
+    ns.RefreshUISoon()
+end
+
+ns.handlers.M = function(sender, char, ts, main)
+    ts = tonumber(ts)
+    local db = Data()
+    if not char or char == "" or not main or main == "" or not ts or db.mine[char] or not Same(sender, char) then return end
+    local c = ns.GetChar(char, true)
+    if (c.mainTs or 0) >= ts then return end
+    c.mainTs, c.main = ts, (main ~= char) and main or nil
+    c.owner = c.owner or sender
+    ns.RefreshUISoon()
+end
+
+-- The main of a saved character (nil if it is one, or we don't know), and a main's known alts.
+function ns.MainOf(key)
+    local c = Data() and Data().chars[key]
+    return c and c.main
+end
+
+function ns.AltsOf(main)
+    local out = {}
+    for key, c in pairs(Data().chars) do
+        if c.main and Same(c.main, main) and c.guild == ns.guild then out[#out + 1] = key end
+    end
+    table.sort(out)
+    return out
+end
+
 ---------------------------------------------------------------------------
 -- Recipe wishlist
 ---------------------------------------------------------------------------
@@ -333,8 +455,8 @@ ns.handlers.W = function(sender, id, from, ts, state, text)
     ns.RefreshUISoon()
 end
 
--- Open wishes, each with who already knows a recipe of that name: { { w, learned = { keys } }, ... }
-function ns.WishList()
+-- [lower-case recipe name] = { keys of who knows it }
+local function KnownByName()
     local known = {}
     for _, v in ipairs(ns.VisibleChars()) do
         for _, p in pairs(v.c.profs) do
@@ -348,11 +470,39 @@ function ns.WishList()
             end
         end
     end
+    return known
+end
+
+-- Open wishes, each with who already knows a recipe of that name: { { w, learned = { keys } }, ... }
+function ns.WishList()
+    local known = KnownByName()
     local out = {}
     for _, w in pairs(Wishes()) do
         if w.state == "open" then out[#out + 1] = { w = w, learned = known[w.text:lower()] } end
     end
     table.sort(out, function(a, b) return a.w.ts > b.w.ts end)
+    return out
+end
+
+-- Recipes a raiding guild wants someone to have. The Wishlist tab lists the ones nobody knows.
+-- ponytail: a fixed list of Classic names; add or remove to taste (names must match the recipe exactly).
+local GAP_RECIPES = {
+    "Transmute: Arcanite", "Flask of the Titans", "Flask of Supreme Power", "Flask of Distilled Wisdom",
+    "Greater Fire Protection Potion", "Greater Shadow Protection Potion", "Greater Nature Protection Potion",
+    "Greater Frost Protection Potion", "Major Healing Potion", "Major Mana Potion", "Free Action Potion",
+    "Elixir of the Mongoose", "Elixir of Giants", "Greater Arcane Elixir", "Mageblood Potion",
+    "Mooncloth", "Elemental Sharpening Stone", "Dense Sharpening Stone", "Thorium Grenade", "Goblin Sapper Charge",
+    "Enchant Weapon - Crusader", "Enchant Weapon - Lifestealing", "Enchant Chest - Major Health",
+    "Enchant Boots - Minor Speed", "Enchant Bracer - Superior Strength", "Enchant Bracer - Healing",
+}
+
+-- Names from GAP_RECIPES that nobody in the guild knows and nobody has wished for yet.
+function ns.GapList()
+    local known, wished, out = KnownByName(), {}, {}
+    for _, w in pairs(Wishes()) do if w.state == "open" then wished[w.text:lower()] = true end end
+    for _, name in ipairs(GAP_RECIPES) do
+        if not known[name:lower()] and not wished[name:lower()] then out[#out + 1] = name end
+    end
     return out
 end
 
@@ -398,19 +548,52 @@ function ns.ParseEvent(text)
     return when, title
 end
 
+local function PostEvent(when, title, weekly)
+    local e = { id = NewId(Events()), from = Me(), ts = Now(), when = when, state = "open", title = title,
+        signups = {}, weekly = weekly or nil }
+    Events()[e.id] = e
+    ns.QueueCtrl(EventMsg(e))
+    ns.RefreshUISoon()
+    return e
+end
+
+-- Weekly events: once one starts, the organizer's addon posts next week's (it only exists on their side,
+-- so it needs them to log in; if they were away for weeks, the next one still lands in the future).
+local function RepeatEvents()
+    local me, now = Me(), Now()
+    for _, e in pairs(Events()) do
+        if e.weekly and not e.repeated and e.title and e.when <= now and Same(e.from, me) then
+            e.repeated = true
+            local t = date("*t", e.when)
+            repeat
+                t.day, t.isdst = t.day + 7, nil -- through a date table, so a clock change keeps the hour
+                t = date("*t", time(t))
+            until time(t) > now
+            local nxt = PostEvent(time(t), e.title, true)
+            ns.Print(("Weekly event posted: %s, %s."):format(nxt.title, date("%a %d %b %H:%M", nxt.when)))
+        end
+    end
+end
+
+function ns.StopWeekly(id)
+    local e = Events()[id]
+    if e then e.weekly = nil; ns.RefreshUISoon() end
+end
+
 function ns.EventCommand(text)
     local me = Me()
     if not me or not IsInGuild() then ns.Print("You need to be in a guild to post events."); return end
+    local weekly
+    text = text:gsub("^[Ww]eekly%s+", function() weekly = true; return "" end)
     local when, title = ns.ParseEvent(text)
     title = title and ns.CleanText(ns.StripLinks(title), 50) or ""
     if not when or title == "" then
-        ns.Print("Usage: /anvil event <day> <HH:MM> <title>  -  day is today, tomorrow, mon..sun or 2026-12-05 (or leave it out)")
+        ns.Print("Usage: /anvil event [weekly] <day> <HH:MM> <title>  -  day is today, tomorrow, mon..sun or 2026-12-05 (or leave it out)")
         return
     end
-    local e = { id = NewId(Events()), from = me, ts = Now(), when = when, state = "open", title = title, signups = {} }
-    Events()[e.id] = e
-    ns.QueueCtrl(EventMsg(e))
-    ns.Print(("Event posted: %s, %s. The guild can sign up in the Events tab."):format(title, date("%a %d %b %H:%M", when)))
+    PostEvent(when, title, weekly)
+    ns.Print(("%s posted: %s, %s. The guild can sign up in the Events tab."):format(weekly and "Weekly event" or "Event",
+        title, date("%a %d %b %H:%M", when)))
     ns.ShowView("events")
 end
 
@@ -484,6 +667,8 @@ end
 function ns.AnnounceGuild()
     local db, me, now = Data(), Me(), Now()
     if not db or not me then return end
+    RepeatEvents() -- before old events are cleared below
+    AnnounceMains()
     for char in pairs(db.mine) do
         local c = db.chars[char]
         if c and c.guild == ns.guild and c.profileTs then ns.QueueCtrl(ProfileMsg(char, c)) end
@@ -546,9 +731,37 @@ local function EventSoon()
         if e.state == "open" and s and s.role ~= "out" and not reminded[e.id] and e.when > now and e.when - now <= 15 * 60 then
             reminded[e.id] = true
             ns.Print(("%s starts in %s - you're coming as %s."):format(e.title, ns.Duration(e.when - now), ROLE_NAMES[s.role]))
+            local raid = ns.EventRaid(e.title)
+            local short = {}
+            for _, x in ipairs(ns.ConsumeCheck(raid and raid.key) or {}) do
+                if x.have < x.need then short[#short + 1] = ("%s %d/%d"):format(x.name, x.have, x.need) end
+            end
+            if #short > 0 then ns.Print("|cffffc75cShort on:|r " .. table.concat(short, ", ")) end
             if PlaySound then pcall(PlaySound, (SOUNDKIT and SOUNDKIT.READY_CHECK) or 8960) end
         end
     end
+end
+
+-- A crafting cooldown on any of my characters came off cooldown (told once per use).
+local function CooldownAlerts()
+    local db, now = Data(), Now()
+    for char in pairs(db.mine) do
+        local c = db.chars[char]
+        for tok, at in pairs(c and c.cds or {}) do
+            c.cdAlerted = c.cdAlerted or {}
+            if at > 0 and at <= now and c.cdAlerted[tok] ~= at then
+                c.cdAlerted[tok] = at
+                local name = type(tok) == "number" and ns.SpellName(tok) or tostring(tok)
+                ns.Print(("%s is ready%s."):format(name, char == Me() and "" or (" on " .. char)))
+            end
+        end
+    end
+end
+
+local function EveryMinute()
+    EventSoon()
+    RepeatEvents()
+    CooldownAlerts()
 end
 
 ---------------------------------------------------------------------------
@@ -564,7 +777,10 @@ ev:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_ENTERING_WORLD" then
         C_Timer.After(10, CheckAttunements)
         C_Timer.After(12, ScanStock)
-        if not ev.ticker then ev.ticker = C_Timer.NewTicker(60, EventSoon) end
+        if not ev.ticker then
+            ev.ticker = C_Timer.NewTicker(60, EveryMinute)
+            C_Timer.After(15, CooldownAlerts) -- what came off cooldown while you were away
+        end
     elseif event == "QUEST_TURNED_IN" then
         C_Timer.After(2, CheckAttunements)
     elseif event == "BANKFRAME_OPENED" then

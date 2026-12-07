@@ -44,10 +44,17 @@ Everyone who wants to share or see recipes needs the addon.
 - The sidebar switches between **Recipes** and **Members**, and filters by profession.
 - Hover a recipe to see everyone who can craft it, their cooldowns, and the materials: how many you have in your bags
   and bank, whether you have them all, and what they cost (needs Auctionator or TSM for prices).
+- Hover **any item** in the game (bags, chat links, the auction house) and a "Guild crafters" line shows who can make it,
+  online people first.
 - Click a recipe to whisper an online crafter with the item linked. Shift-click links it in chat.
+- Missing a material? The recipe tooltip shows who has it in shared [Stock](#stock-guild-bank).
 - In **Members**, click someone to see all their recipes. Click the name tag (or press Backspace) to go back.
+- **Mains and alts:** type `/anvil main` on your main. Your other characters show as "alt of ..." in Members and
+  in recipe tooltips, and searching a main's name finds their alts. Until you pick one, the first character you
+  log in with is the main. Each alt is linked once it has logged in with the addon.
 - A green dot marks people who are online.
 - Minimap button: right-click to sync, drag to move.
+- Drag the window's bottom-right corner to resize it (double-click the corner for the default size).
 
 ### Craft orders
 Right-click a recipe, then pick how many, the crafter (or "anyone") and a note.
@@ -87,18 +94,25 @@ You can also request an item from the **Stock** tab: hover a row and click **Req
 ### Cooldowns and attunements
 - **Cooldowns** (transmutes, Mooncloth and the like) are picked up when you open the profession window.
   The recipe list shows when the next one can be made ("ready" or "1d 3h"), and recipe and member
-  tooltips show each crafter's cooldown.
+  tooltips show each crafter's cooldown. You're told in chat when one of your characters' cooldowns is ready.
 - **Attunements** are detected automatically: Molten Core, Onyxia, Blackwing Lair, Naxxramas, and the UBRS and Scholomance keys.
   Hover a member to see theirs, or search "Onyxia" in Members to list everyone attuned.
 
 ### Events
 - `/anvil event fri 20:00 Molten Core` posts an event. Days can also be `today`, `tomorrow` or a date like `2026-12-05`.
 - Everyone signs up as Tank, Heal, DPS or Can't in the **Events** tab.
-- You get a reminder 15 minutes before it starts.
+- You get a reminder 15 minutes before it starts, with any consumables you're short on.
+- `/anvil event weekly fri 20:00 Molten Core` repeats every week: when it starts, the organizer's addon posts next
+  week's. **Stop weekly** on the event ends the series.
+- Events with MC, Ony, BWL, Naxx, UBRS or Scholo in the title are raid events. Hover one to see who signed up without
+  the attunement, and your own consumables against a suggested amount (the list is `CONSUMES` in `Guild.lua`).
 
 ### Wishlist
 `/anvil wish Flask of the Titans` asks the guild for someone to learn a recipe.
 The **Wishlist** tab shows when someone knows it.
+
+At the bottom, **Nobody in the guild knows** lists important raid recipes (flasks, protection potions, Crusader...)
+that nobody has shared. Click **Wish** to put one on the wishlist. The list is `GAP_RECIPES` in `Guild.lua`.
 
 ### Quests
 The **Quests** tab lists the time-gated quests on WoW: Forever: In Demand (weekly, Pix Xizzix in Booty Bay),
@@ -117,7 +131,8 @@ Faire timer follows its schedule (the Monday after the first Friday of the month
 | `/anvil orders` | Open the Orders tab |
 | `/anvil need <count> <item>` | Ask the guild for materials |
 | `/anvil stock on` / `off` | Share this character's bags and bank, or stop |
-| `/anvil event <day> <HH:MM> <title>` | Post an event (no text: show events) |
+| `/anvil event [weekly] <day> <HH:MM> <title>` | Post an event, optionally every week (no text: show events) |
+| `/anvil main` | Make this character your main |
 | `/anvil wish <recipe>` | Add to the recipe wishlist (no text: show it) |
 | `/anvil sync` | Ask guildmates for fresh data |
 | `/anvil clear` | Forget all guildmates' data (keeps yours) |
@@ -169,5 +184,4 @@ SoggyAnvil/
   so old and new versions don't mix data.
 - **Release zip:** zip the `SoggyAnvil` folder itself, so the zip contains `SoggyAnvil\SoggyAnvil.toc`.
 
-**Ideas:** "who can craft this" on item tooltips, a button on the profession window, an "online crafter" alert,
-a consumables check before raids.
+**Ideas:** a button on the profession window, an "online crafter" alert.

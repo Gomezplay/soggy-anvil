@@ -19,7 +19,7 @@
 --   D^char^prof^ts^skill^max^i^n^ids   one chunk (i of n) of the recipe list
 --   L^char^prof1,prof2                 the full list of professions that char currently has
 --   O^id^from^to^recipe^qty^status^by^updated^prof^note^placed^paid^price   a craft order (see Orders.lua)
---   P, G, K, W, E, J                   profiles, shared stock, wishlist and events (see Guild.lua)
+--   P, G, K, W, E, J, M                profiles, shared stock, wishlist, events and mains/alts (see Guild.lua)
 --   A^char                             "please announce (V) everything you have for char" (sent when an L
 --                                      names a profession we have nothing for - the V was probably lost)
 --
@@ -411,6 +411,7 @@ function ns.NewId(tbl)
 end
 
 local function RefreshUISoon()
+    if ns.ClearCraftIndex then ns.ClearCraftIndex() end -- item tooltips' "Guild crafters" (UI.lua)
     Debounce("ui", 0.3, function() if ns.RefreshUI then ns.RefreshUI() end end)
     if ns.RefreshMailPanel then Debounce("mailpanel", 0.3, ns.RefreshMailPanel) end
 end
@@ -1515,6 +1516,8 @@ SlashCmdList.SOGGYANVIL = function(msg)
         if rest == "" then ns.ShowView("wishes") else ns.AddWish(rest) end
     elseif cmd == "event" or cmd == "events" then
         if rest == "" then ns.ShowView("events") else ns.EventCommand(rest) end
+    elseif cmd == "main" then
+        ns.SetMain()
     else
         ns.Print("Commands (/anvil help shows them in the window, with how to use them):")
         ns.Print("  /anvil - open the window")
@@ -1523,7 +1526,8 @@ SlashCmdList.SOGGYANVIL = function(msg)
         ns.Print("  /anvil need 20 <item> - ask the guild for materials")
         ns.Print("  /anvil stock on|off - share this character's bags and bank with the guild")
         ns.Print("  /anvil wish <recipe> - ask for someone to learn a recipe (no text: show the wishlist)")
-        ns.Print("  /anvil event fri 20:00 Molten Core - post an event (no text: show events)")
+        ns.Print("  /anvil event [weekly] fri 20:00 Molten Core - post an event (no text: show events)")
+        ns.Print("  /anvil main - make this character your main (your others show as its alts)")
         ns.Print("  /anvil sync - ask the guild for fresh data")
         ns.Print("  /anvil status - is syncing working, and who has the addon")
         ns.Print("  /anvil log [n] - show the last sync events")
