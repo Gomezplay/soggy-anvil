@@ -9,15 +9,23 @@ local ADDON, ns = ...
 local W, H = 920, 530           -- default size; drag the bottom-right corner to resize (saved in SoggyAnvilDB.ui)
 local MIN_W, MIN_H = 760, 400
 local HEADER_H, SIDEBAR_W = 52, 186
-local ROW_H, ROWS, MAX_ROWS = 28, 14, 40 -- ROWS = how many fit the current height (see Relayout)
+local ROW_H, ROWS, MAX_ROWS = 30, 14, 40 -- ROWS = how many fit the current height (see Relayout)
 local FOOTER_H = 32
 local LIST_TOP = HEADER_H + 54
 local FONT = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
 
 local C = {
     bg       = { 0.050, 0.041, 0.033, 0.97 },
+    bgTop    = { 0.072, 0.058, 0.044, 0.97 },
     header   = { 0.085, 0.066, 0.047, 1 },
+    headerTop = { 0.125, 0.095, 0.064, 1 },
     sidebar  = { 0.066, 0.053, 0.040, 1 },
+    sidebarEnd = { 0.052, 0.042, 0.032, 1 },
+    btn      = { 0.11, 0.085, 0.06, 1 },
+    btnTop   = { 0.17, 0.13, 0.085, 1 },
+    btnHot   = { 0.18, 0.135, 0.08, 1 },
+    btnHotTop = { 0.27, 0.20, 0.11, 1 },
+    iconBorder = { 0.36, 0.28, 0.16, 1 },
     border   = { 0.42, 0.32, 0.17, 1 },
     gold     = { 1.00, 0.78, 0.36 },
     goldDim  = { 0.78, 0.62, 0.34 },
@@ -93,6 +101,51 @@ local function Text(parent, size, color, justify)
     return fs
 end
 
+-- A color fade across a texture: "VERTICAL" goes bottom (from) to top (to), "HORIZONTAL" left to right.
+-- Every supported client has SetGradient(orientation, color, color); if one doesn't, the texture stays a flat `to`.
+local function Gradient(t, orientation, from, to)
+    t:SetColorTexture(1, 1, 1, 1)
+    local ok = CreateColor and pcall(t.SetGradient, t, orientation,
+        CreateColor(from[1], from[2], from[3], from[4] or 1), CreateColor(to[1], to[2], to[3], to[4] or 1))
+    if not ok then t:SetColorTexture(to[1], to[2], to[3], to[4] or 1) end
+    return t
+end
+
+local function GradTex(parent, layer, orientation, from, to, sub)
+    return Gradient(parent:CreateTexture(nil, layer or "BACKGROUND", nil, sub), orientation, from, to)
+end
+
+-- A window or popup: soft shadow, a body a little lighter at the top, a border and a faint top highlight.
+local function Panel(f, borderColor)
+    for i, a in ipairs({ 0.10, 0.16, 0.24 }) do -- three layers of shadow, each smaller and darker
+        local s = Tex(f, "BACKGROUND", { 0, 0, 0, a }, -8)
+        local d = 10 - i * 3
+        s:SetPoint("TOPLEFT", -d, d - 2)
+        s:SetPoint("BOTTOMRIGHT", d, -d - 2)
+    end
+    GradTex(f, "BACKGROUND", "VERTICAL", C.bg, C.bgTop, -7):SetAllPoints()
+    Border(f, borderColor or C.border)
+    local shine = Tex(f, "BORDER", { 1, 0.9, 0.7, 0.07 })
+    shine:SetPoint("TOPLEFT", 1, -1); shine:SetPoint("TOPRIGHT", -1, -1); shine:SetHeight(1)
+end
+
+-- A line that fades out toward both ends (for headers and dividers).
+local function FadeLine(parent, color, alpha, layer)
+    local l = GradTex(parent, layer or "ARTWORK", "HORIZONTAL", { color[1], color[2], color[3], 0 }, { color[1], color[2], color[3], alpha })
+    local r = GradTex(parent, layer or "ARTWORK", "HORIZONTAL", { color[1], color[2], color[3], alpha }, { color[1], color[2], color[3], 0 })
+    l:SetHeight(1); r:SetHeight(1)
+    local line = { l = l, r = r }
+    -- along the parent's bottom edge, y up from it, from lx (left inset) to rx (right inset, negative)
+    function line:Place(lx, y, rx)
+        l:ClearAllPoints(); r:ClearAllPoints()
+        l:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", lx, y)
+        l:SetPoint("BOTTOMRIGHT", parent, "BOTTOM", 0, y)
+        r:SetPoint("BOTTOMLEFT", parent, "BOTTOM", 0, y)
+        r:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", rx, y)
+    end
+    return line
+end
+
 local function IconBox(parent, size)
     local holder = CreateFrame("Frame", nil, parent)
     holder:SetSize(size, size)
@@ -102,27 +155,38 @@ local function IconBox(parent, size)
     icon:SetPoint("BOTTOMRIGHT", -1, 1)
     icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
     holder.icon = icon
-    Border(holder, { 0.30, 0.24, 0.14, 1 })
+    Border(holder, C.iconBorder)
+    -- a soft dark edge inside the frame, so icons look set in rather than pasted on
+    local inner = holder:CreateTexture(nil, "OVERLAY")
+    inner:SetPoint("TOPLEFT", 1, -1); inner:SetPoint("BOTTOMRIGHT", -1, 1)
+    Gradient(inner, "VERTICAL", { 0, 0, 0, 0.35 }, { 0, 0, 0, 0 })
     return holder
+end
+
+-- A button background: lighter at the top, brighter while the mouse is over it.
+local function PaintButton(bg, hot)
+    if hot then Gradient(bg, "VERTICAL", C.btnHot, C.btnHotTop) else Gradient(bg, "VERTICAL", C.btn, C.btnTop) end
 end
 
 local function FlatButton(parent, w, h, label)
     local b = CreateFrame("Button", nil, parent)
     b:SetSize(w, h)
-    b.bg = Tex(b, "BACKGROUND", { 0.13, 0.10, 0.07, 1 })
+    b.bg = b:CreateTexture(nil, "BACKGROUND")
     b.bg:SetAllPoints()
+    PaintButton(b.bg, false)
     Border(b, C.border)
     b.label = Text(b, 12, C.gold, "CENTER")
     b.label:SetPoint("CENTER", 0, 0)
     b.label:SetText(label)
-    b:SetScript("OnEnter", function(self) self.bg:SetColorTexture(0.20, 0.15, 0.09, 1); self:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
-    b:SetScript("OnLeave", function(self) self.bg:SetColorTexture(0.13, 0.10, 0.07, 1); self:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
+    b:SetScript("OnEnter", function(self) PaintButton(self.bg, true); self:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
+    b:SetScript("OnLeave", function(self) PaintButton(self.bg, false); self:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
     b:SetScript("OnMouseDown", function(self) self.label:SetPoint("CENTER", 1, -1) end)
     b:SetScript("OnMouseUp", function(self) self.label:SetPoint("CENTER", 0, 0) end)
     return b
 end
 
-ns.Skin = { C = C, Tex = Tex, Border = Border, Text = Text, FlatButton = FlatButton }
+ns.Skin = { C = C, Tex = Tex, Border = Border, Text = Text, FlatButton = FlatButton, Panel = Panel,
+    PaintButton = PaintButton, Gradient = Gradient }
 
 ---------------------------------------------------------------------------
 -- State
@@ -641,11 +705,13 @@ local function UpdateRows()
             row.right:SetPoint("RIGHT", -10, 0)
             row.right:SetJustifyH("RIGHT")
             row.icon:Show(); row.isHeader = nil
+            row.headLine:Hide()
             for _, pip in ipairs(row.pips) do pip:Hide() end
             row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 0)
             if e.header then
                 -- a section title inside the list
                 row.isHeader = true
+                row.headLine:Show()
                 row.stripe:Hide()
                 row.icon:Hide()
                 local fold = e.helpSection and (e.collapsed and "|cffffc75c+|r  " or "|cffffc75c-|r  ") or ""
@@ -1453,10 +1519,13 @@ local function NavButton(parent, icon, label, h)
     h = h or NAV_H
     local b = CreateFrame("Button", nil, parent)
     b:SetSize(SIDEBAR_W - 16, h)
-    b.sel = Tex(b, "BACKGROUND", C.selected); b.sel:SetAllPoints(); b.sel:Hide()
-    b.hov = Tex(b, "BACKGROUND", C.hover, 1); b.hov:SetAllPoints(); b.hov:Hide()
+    local sel, hov = C.selected, C.hover
+    b.sel = GradTex(b, "BACKGROUND", "HORIZONTAL", { sel[1], sel[2], sel[3], sel[4] * 1.8 }, { sel[1], sel[2], sel[3], 0 })
+    b.sel:SetAllPoints(); b.sel:Hide()
+    b.hov = GradTex(b, "BACKGROUND", "HORIZONTAL", { hov[1], hov[2], hov[3], hov[4] * 1.5 }, { hov[1], hov[2], hov[3], 0 }, 1)
+    b.hov:SetAllPoints(); b.hov:Hide()
     b.bar = Tex(b, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 1 })
-    b.bar:SetPoint("TOPLEFT"); b.bar:SetPoint("BOTTOMLEFT"); b.bar:SetWidth(2); b.bar:Hide()
+    b.bar:SetPoint("TOPLEFT", 0, -3); b.bar:SetPoint("BOTTOMLEFT", 0, 3); b.bar:SetWidth(3); b.bar:Hide()
     b.icon = b:CreateTexture(nil, "ARTWORK")
     b.icon:SetSize(h - 6, h - 6)
     b.icon:SetPoint("LEFT", 10, 0)
@@ -1597,12 +1666,7 @@ local function CreateUI()
     frame:Hide()
     tinsert(UISpecialFrames, "SoggyAnvilFrame")
 
-    -- soft shadow + body
-    local shadow = Tex(frame, "BACKGROUND", { 0, 0, 0, 0.45 }, -8)
-    shadow:SetPoint("TOPLEFT", -6, 6)
-    shadow:SetPoint("BOTTOMRIGHT", 6, -6)
-    Tex(frame, "BACKGROUND", C.bg, -7):SetAllPoints()
-    Border(frame, C.border)
+    Panel(frame)
 
     -- header
     local header = CreateFrame("Frame", nil, frame)
@@ -1613,18 +1677,21 @@ local function CreateUI()
     header:RegisterForDrag("LeftButton")
     header:SetScript("OnDragStart", function() frame:StartMoving() end)
     header:SetScript("OnDragStop", function() frame:StopMovingOrSizing() end)
-    Tex(header, "BACKGROUND", C.header):SetAllPoints()
-    local glow = Tex(header, "BORDER", { C.gold[1], C.gold[2], C.gold[3], 0.06 })
+    GradTex(header, "BACKGROUND", "VERTICAL", C.header, C.headerTop):SetAllPoints()
+    local glow = GradTex(header, "BORDER", "VERTICAL", { C.gold[1], C.gold[2], C.gold[3], 0 }, { C.gold[1], C.gold[2], C.gold[3], 0.07 })
     glow:SetPoint("TOPLEFT"); glow:SetPoint("TOPRIGHT"); glow:SetHeight(HEADER_H / 2)
-    local line = Tex(header, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.55 })
-    line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+    local base = Tex(header, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.45 })
+    base:SetPoint("BOTTOMLEFT"); base:SetPoint("BOTTOMRIGHT"); base:SetHeight(1)
+    FadeLine(header, C.gold, 0.9, "OVERLAY"):Place(0, 0, 0) -- bright in the middle, over the dim base line
 
     local logo = IconBox(header, 34)
     logo:SetPoint("LEFT", 12, 0)
     logo.icon:SetTexture("Interface\\Icons\\Trade_BlackSmithing")
     logo:SetBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.8)
 
-    local title = Text(header, 18, C.gold)
+    local title = Text(header, 19, C.gold)
+    title:SetShadowOffset(1, -2)
+    title:SetShadowColor(0, 0, 0, 1)
     title:SetPoint("TOPLEFT", logo, "TOPRIGHT", 10, -1)
     title:SetText("The Soggy Anvil")
 
@@ -1659,7 +1726,7 @@ local function CreateUI()
     sidebar:SetPoint("TOPLEFT", 1, -(HEADER_H + 1))
     sidebar:SetPoint("BOTTOMLEFT", 1, 1)
     sidebar:SetWidth(SIDEBAR_W)
-    Tex(sidebar, "BACKGROUND", C.sidebar):SetAllPoints()
+    GradTex(sidebar, "BACKGROUND", "VERTICAL", C.sidebarEnd, C.sidebar):SetAllPoints()
     local sep = Tex(sidebar, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.6 })
     sep:SetPoint("TOPRIGHT"); sep:SetPoint("BOTTOMRIGHT"); sep:SetWidth(1)
 
@@ -1712,6 +1779,8 @@ local function CreateUI()
     searchBox:SetTextColor(C.text[1], C.text[2], C.text[3])
     searchBox:SetTextInsets(28, 8, 0, 0)
     Tex(searchBox, "BACKGROUND", C.input):SetAllPoints()
+    local shade = GradTex(searchBox, "BACKGROUND", "VERTICAL", { 0, 0, 0, 0 }, { 0, 0, 0, 0.35 }, 1)
+    shade:SetPoint("TOPLEFT", 1, -1); shade:SetPoint("TOPRIGHT", -1, -1); shade:SetHeight(8)
     Border(searchBox, C.border)
     local mag = searchBox:CreateTexture(nil, "OVERLAY")
     mag:SetTexture("Interface\\Common\\UI-Searchbox-Icon")
@@ -1807,9 +1876,15 @@ local function CreateUI()
         row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 
         row.stripe = Tex(row, "BACKGROUND", C.rowAlt); row.stripe:SetAllPoints()
-        row.hover = Tex(row, "BACKGROUND", C.hover, 1); row.hover:SetAllPoints(); row.hover:Hide()
+        local hov = C.hover
+        row.hover = GradTex(row, "BACKGROUND", "HORIZONTAL", { hov[1], hov[2], hov[3], hov[4] * 1.6 }, { hov[1], hov[2], hov[3], hov[4] * 0.3 }, 1)
+        row.hover:SetAllPoints(); row.hover:Hide()
         row.accent = Tex(row, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.9 })
-        row.accent:SetPoint("TOPLEFT"); row.accent:SetPoint("BOTTOMLEFT"); row.accent:SetWidth(2); row.accent:Hide()
+        row.accent:SetPoint("TOPLEFT", 0, -2); row.accent:SetPoint("BOTTOMLEFT", 0, 2); row.accent:SetWidth(2); row.accent:Hide()
+        -- the gold underline of a section title in the list (shown only on those rows)
+        row.headLine = GradTex(row, "ARTWORK", "HORIZONTAL", { C.gold[1], C.gold[2], C.gold[3], 0.5 }, { C.gold[1], C.gold[2], C.gold[3], 0 })
+        row.headLine:SetPoint("BOTTOMLEFT", 4, 3); row.headLine:SetPoint("BOTTOMRIGHT", -4, 3); row.headLine:SetHeight(1)
+        row.headLine:Hide()
 
         row.icon = IconBox(row, 22)
         row.icon:SetPoint("LEFT", 8, 0)
@@ -1868,9 +1943,10 @@ local function CreateUI()
     slider:SetPoint("TOPLEFT", list, "TOPRIGHT", 9, 0)
     slider:SetPoint("BOTTOMLEFT", list, "BOTTOMRIGHT", 9, 0)
     slider:SetValueStep(1)
-    Tex(slider, "BACKGROUND", { 1, 1, 1, 0.05 }):SetAllPoints()
+    local track = Tex(slider, "BACKGROUND", { 0, 0, 0, 0.35 })
+    track:SetPoint("TOP"); track:SetPoint("BOTTOM"); track:SetWidth(2)
     local thumb = slider:CreateTexture(nil, "ARTWORK")
-    thumb:SetColorTexture(C.goldDim[1], C.goldDim[2], C.goldDim[3], 0.8)
+    Gradient(thumb, "HORIZONTAL", { C.goldDim[1], C.goldDim[2], C.goldDim[3], 0.75 }, { C.gold[1], C.gold[2], C.gold[3], 0.9 })
     thumb:SetSize(6, 40)
     slider:SetThumbTexture(thumb)
     slider:SetScript("OnValueChanged", function(_, value)
@@ -1934,10 +2010,7 @@ local function CreateUI()
     grip:SetScript("OnDoubleClick", function() frame:SetSize(W, H); if ns.DB() then ns.DB().ui = nil end end)
 
     -- footer
-    local footLine = Tex(frame, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.4 })
-    footLine:SetHeight(1)
-    footLine:SetPoint("BOTTOMLEFT", contentLeft, 30)
-    footLine:SetPoint("BOTTOMRIGHT", -16, 30)
+    FadeLine(frame, C.border, 0.7):Place(contentLeft, 30, -16)
 
     versionText = Text(frame, 10, C.muted, "RIGHT")
     versionText:SetPoint("BOTTOMRIGHT", -22, 11) -- (clear of the resize grip)
@@ -2117,9 +2190,8 @@ local function BuildOrderDialog()
     d:SetPoint("CENTER", frame, "CENTER", 60, 20)
     d:SetFrameStrata("DIALOG")
     d:EnableMouse(true)
-    Tex(d, "BACKGROUND", C.bg):SetAllPoints()
-    Border(d, C.gold)
-    local head = Tex(d, "ARTWORK", C.header)
+    Panel(d, C.gold)
+    local head = GradTex(d, "ARTWORK", "VERTICAL", C.header, C.headerTop)
     head:SetPoint("TOPLEFT", 1, -1); head:SetPoint("TOPRIGHT", -1, -1); head:SetHeight(26)
     d.title = Text(d, 13, C.gold)
     d.title:SetPoint("TOPLEFT", 12, -8)
@@ -2300,8 +2372,7 @@ local function BuildToast()
     f:SetSize(330, 58)
     f:SetPoint("TOP", UIParent, "TOP", 0, -110)
     f:SetFrameStrata("DIALOG")
-    Tex(f, "BACKGROUND", C.bg):SetAllPoints()
-    Border(f, C.gold)
+    Panel(f, C.gold)
     local bar = Tex(f, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.9 })
     bar:SetPoint("TOPLEFT"); bar:SetPoint("BOTTOMLEFT"); bar:SetWidth(3)
     f.icon = IconBox(f, 36)
