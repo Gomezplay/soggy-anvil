@@ -20,7 +20,7 @@
 --   D^char^prof^ts^skill^max^i^n^ids[^r]  one chunk (i of n) of the recipe list
 --   L^char^prof1,prof2                 the full list of professions that char currently has
 --   O^id^from^to^recipe^qty^status^by^updated^prof^note^placed^paid^price   a craft order (see Orders.lua)
---   P, G, K, W, E, J, M                profiles, shared stock, wishlist, events and mains/alts (see Guild.lua)
+--   P, G, K, W, E, J, M, B, C          profiles, shared stock, wishlist, events, mains/alts, bounties and claims (see Guild.lua)
 --   A^char                             "please announce (V) everything you have for char" (sent when an L
 --                                      names a profession we have nothing for - the V was probably lost)
 --
@@ -251,6 +251,7 @@ if type(Constants) == "table" and type(Constants.CharacterNameSeparatorConsts) =
     and type(Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR) == "string" then
     SURNAME_SEP = Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR
 end
+ns.SURNAME_SEP = SURNAME_SEP
 
 local function ReadMyName()
     local first, second = (UnitNameUnmodified or UnitName)("player")
@@ -1682,6 +1683,8 @@ SlashCmdList.SOGGYANVIL = function(msg)
         if rest == "" then ns.ShowView("wishes") else ns.AddWish(rest) end
     elseif cmd == "event" or cmd == "events" then
         if rest == "" then ns.ShowView("events") else ns.EventCommand(rest) end
+    elseif cmd == "bounty" or cmd == "bounties" then
+        if rest == "" then ns.ShowView("bounties") else ns.BountyCommand(rest) end
     elseif cmd == "main" then
         ns.SetMain()
     else
@@ -1693,6 +1696,7 @@ SlashCmdList.SOGGYANVIL = function(msg)
         ns.Print("  /anvil stock on|off - share this character's bags and bank with the guild")
         ns.Print("  /anvil wish <recipe> - ask for someone to learn a recipe (no text: show the wishlist)")
         ns.Print("  /anvil event [weekly] fri 20:00 Molten Core - post an event (no text: show events)")
+        ns.Print("  /anvil bounty <name|target> [- reward] - put a bounty on a player (no text: show bounties)")
         ns.Print("  /anvil main - make this character your main (your others show as its alts)")
         ns.Print("  /anvil sync - ask the guild for fresh data")
         ns.Print("  /anvil status - is syncing working, and who has the addon")

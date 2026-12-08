@@ -18,6 +18,7 @@ Type `/anvil help` for every command inside the game.
   - [Cooldowns and attunements](#cooldowns-and-attunements)
   - [Events](#events)
   - [Wishlist](#wishlist)
+  - [Bounties](#bounties)
   - [Quests](#quests)
 - [Commands](#commands)
 - [Troubleshooting](#troubleshooting)
@@ -114,6 +115,19 @@ The **Wishlist** tab shows when someone knows it.
 At the bottom, **Nobody in the guild knows** lists important raid recipes (flasks, protection potions, Crusader...)
 that nobody has shared. Click **Wish** to put one on the wishlist. The list is `GAP_RECIPES` in `Guild.lua`.
 
+### Bounties
+`/anvil bounty Gankalot - 50g, camped me in STV` puts a bounty on a player (`/anvil bounty target - 50g` uses
+the player you have targeted). Everyone in the guild with the addon gets a raid warning and a chat line when that
+player comes near: when their nameplate shows, you target or mouse over them, or (on clients that let addons read
+the combat log) they fight nearby. At most one warning per player every 5 minutes. The **Bounties** tab lists them
+all with when and where you last saw each target.
+
+Claiming and paying: when you or your group kill a bounty target, the addon claims the bounty for everyone in the
+group and tells whoever posted it. No kill seen (or on newer retail clients, where addons can't read the combat log)?
+Click **Claim**. The poster opens the Send Mail tab at a mailbox and clicks **Pay** next to a claimer: the amount at
+the start of the reward (`50g, ...`) is filled in, and sending the mail closes the bounty. A reward without an amount
+is paid by hand; then click **Remove**.
+
 ### Quests
 The **Quests** tab lists the time-gated quests on WoW: Forever: In Demand (weekly, Pix Xizzix in Booty Bay),
 Field of Honor (weekly PvP), Craftsman's Writs (daily), the Sunday Fishing Extravaganza, the Darkmoon Faire and
@@ -134,6 +148,7 @@ Faire timer follows its schedule (the Monday after the first Friday of the month
 | `/anvil event [weekly] <day> <HH:MM> <title>` | Post an event, optionally every week (no text: show events) |
 | `/anvil main` | Make this character your main |
 | `/anvil wish <recipe>` | Add to the recipe wishlist (no text: show it) |
+| `/anvil bounty <name> [- reward]` | Put a bounty on a player (no text: show bounties) |
 | `/anvil sync` | Ask guildmates for fresh data |
 | `/anvil clear` | Forget all guildmates' data (keeps yours) |
 | `/anvil minimap` | Show or hide the minimap button |
@@ -171,7 +186,7 @@ SoggyAnvil/
   SoggyAnvil.toc   addon info + load order (## Interface: 16001 = WoW Forever)
   Core.lua         saving your recipes, guild sync over the hidden addon channel, slash commands
   Orders.lua       craft orders and material requests (sync + the mailbox panel)
-  Guild.lua        attunements, cooldowns, shared stock, wishlist, events, login reminders
+  Guild.lua        attunements, cooldowns, shared stock, wishlist, events, bounties, login reminders
   Quests.lua       the time-gated quest list, reset timers and turn-in tracking
   UI.lua           the main window (sidebar, search, list, tooltips)
   Minimap.lua      the minimap button

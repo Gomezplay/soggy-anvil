@@ -678,7 +678,7 @@ local function SetMailMoney(copper)
     end
 end
 
-local function FillMail(name, subject, want, kind, id, label, money)
+local function FillMail(name, subject, want, kind, id, label, money, onSent)
     -- The Send Mail tab is opened by the player: clicking it from addon code can break the mailbox.
     if not SendTabOpen() then
         ns.Print("Open the Send Mail tab first, then click again.")
@@ -692,7 +692,7 @@ local function FillMail(name, subject, want, kind, id, label, money)
     end
     if SendMailNameEditBox then SendMailNameEditBox:SetText(name) end
     if SendMailSubjectEditBox then SendMailSubjectEditBox:SetText(subject) end
-    pending = { id = id, kind = kind, name = name, subject = subject, at = GetTime() }
+    pending = { id = id, kind = kind, name = name, subject = subject, at = GetTime(), onSent = onSent }
     if money then
         if GetMoney and GetMoney() < money then
             ns.Print(("You don't have %s on you."):format(ns.MoneyText(money)))
@@ -919,6 +919,9 @@ function ns.RefreshMailPanel()
     panel:Show()
 end
 
+-- Fill in a money mail; onSent runs once it's actually sent (bounties use this).
+function ns.MailMoney(name, subject, money, onSent) FillMail(name, subject, nil, "money", nil, "", money, onSent) end
+
 ---------------------------------------------------------------------------
 -- Events
 ---------------------------------------------------------------------------
@@ -943,6 +946,7 @@ ev:SetScript("OnEvent", function(_, event)
         -- only the mail we filled: same person and our subject (not another mail to them sent meanwhile)
         if lastSendTo and lastSendTo:lower() ~= p.name:lower() then return end
         if lastSendSubject and lastSendSubject ~= p.subject then return end
+        if p.onSent then p.onSent(); return end
         local o = Orders()[p.id]
         if not o then return end
         if p.kind == "item" and ACTIVE[o.status] and o.status ~= SENT then

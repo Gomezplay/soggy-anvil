@@ -8,6 +8,9 @@
 --   E^id^from^ts^when^state^title         a guild event (state open / cancelled), when = unix time
 --   J^id^char^ts^role                     a sign-up for an event: tank, heal, dps or out
 --   M^char^ts^main                        char belongs to the same player as main (char == main: it is the main)
+--   B^id^from^ts^state^target^reward^paidTo   a bounty on a player (state open / removed; paidTo: who got it)
+--   C^id^char^ts^how                      char claims bounty id: how = kill (the addon saw their group kill
+--                                         the target) or said (they clicked Claim)
 --
 -- Same rules as orders: whoever owns a thing repeats it on every roll call / heartbeat, and the newest
 -- timestamp wins, so a lost message is caught up within ~10 minutes.
@@ -662,6 +665,242 @@ function ns.EventRoster(e)
 end
 
 ---------------------------------------------------------------------------
+-- Bounties: a guildmate puts a price on another player's head; everyone with the addon is warned when
+-- that player comes near. The game only tells addons about players nearby through nameplates, the
+-- target, the mouseover and (where addons may read it) the combat log, so "near" means within their range.
+---------------------------------------------------------------------------
+local function Bounties() return Table("bounties") end
+local function BountyMsg(b)
+    return ("B^%s^%s^%d^%s^%s^%s^%s"):format(b.id, b.from, b.ts, b.state, b.target, b.reward, b.paidTo or "")
+end
+local function ClaimMsg(id, char, c) return ("C^%s^%s^%d^%s"):format(id, char, c.ts, c.how) end
+local function Lower(s) return tostring(s or ""):lower() end
+
+-- The money at the start of the reward ("50g, camped me in STV" -> 50 gold), in copper; 0 if none.
+function ns.BountyAmount(b) return ns.ParseMoney(b.reward:match("^[%d%s%.gsc]*")) end
+
+-- A player unit's name, and its full "Name Surname" on Forever (same as the name elsewhere).
+local function UnitNames(unit)
+    if not UnitIsPlayer(unit) then return end
+    local first, second = UnitName(unit)
+    if type(first) ~= "string" or (issecretvalue and issecretvalue(first)) then return end
+    if type(second) == "string" and second ~= "" and not (issecretvalue and issecretvalue(second)) then
+        return first, first .. ns.SURNAME_SEP .. second
+    end
+    return first, first
+end
+
+-- [lower-case target] = true for open bounties; rebuilt after a bounty is added (a removed one just stays
+-- until then, harmlessly: Spotted checks the bounties themselves)
+local wanted
+local function Wanted()
+    if not wanted then
+        wanted = {}
+        for _, b in pairs(Bounties()) do if b.state == "open" then wanted[Lower(b.target)] = true end end
+    end
+    return wanted
+end
+
+-- "Name Surname - 50g, ganked me in STV" -> "Name Surname", "50g, ganked me in STV"
+function ns.BountyCommand(text)
+    local me = Me()
+    if not me or not IsInGuild() then ns.Print("You need to be in a guild to post bounties."); return end
+    local name, reward = text:match("^(.-)%s+%-%s+(.*)$")
+    name, reward = name or text, reward or ""
+    if Lower(name) == "target" then
+        name = select(2, UnitNames("target"))
+        if not name then ns.Print("Target a player first."); return end
+    end
+    name = ns.NormalizeName(ns.CleanText(ns.StripLinks(name), 40)) or "" -- "Name-Realm" -> "Name"
+    reward = ns.CleanText(ns.StripLinks(reward), 60)
+    if name == "" then
+        ns.Print("Usage: /anvil bounty <name> [- reward or reason]   (name can be \"target\")")
+        return
+    end
+    for _, b in pairs(Bounties()) do
+        if b.state == "open" and Lower(b.target) == Lower(name) and Same(b.from, me) then
+            ns.Print(("You already have a bounty on %s."):format(name))
+            return
+        end
+    end
+    local b = { id = NewId(Bounties()), from = me, ts = Now(), state = "open", target = name, reward = reward }
+    Bounties()[b.id] = b
+    wanted = nil
+    ns.QueueCtrl(BountyMsg(b))
+    ns.Print(("Bounty posted on %s%s. The guild is warned when they come near."):format(name, reward ~= "" and (": " .. reward) or ""))
+    ns.ShowView("bounties")
+end
+
+function ns.RemoveBounty(id)
+    local b = Bounties()[id]
+    if not b or not Same(b.from, Me()) then return end
+    b.state, b.ts = "removed", math.max(Now(), b.ts + 1)
+    ns.QueueCtrl(BountyMsg(b))
+    ns.RefreshUISoon()
+end
+
+ns.handlers.B = function(sender, id, from, ts, state, target, reward, paidTo)
+    ts = tonumber(ts)
+    if not id or id == "" or #id > 16 or not from or not ts or not target or target == "" then return end
+    if (state ~= "open" and state ~= "removed") or not Same(sender, from) then return end
+    local b = Bounties()[id]
+    if b and (b.ts >= ts or not Same(b.from, from)) then return end
+    b = b or { id = id }
+    if state == "removed" and b.state == "open" and paidTo and paidTo ~= "" and Same(paidTo, Me()) then
+        ns.Print(("%s paid you the bounty on %s - check your mail."):format(ns.OrderName(from), target))
+    end
+    b.from, b.ts, b.state = from, ts, state
+    b.target, b.reward = ns.CleanText(target, 40), ns.CleanText(reward or "", 60)
+    b.paidTo = paidTo ~= "" and paidTo or nil
+    Bounties()[id] = b
+    wanted = nil
+    ns.RefreshUISoon()
+end
+
+-- Claiming: whoever got the target says so; only the poster can pay and close the bounty.
+function ns.ClaimBounty(id, how)
+    local b, me = Bounties()[id], Me()
+    if not b or b.state ~= "open" or not me or Same(b.from, me) then return end
+    b.claims = b.claims or {}
+    local c = b.claims[me]
+    if c and (c.how == "kill" or how ~= "kill") then return end -- a seen kill outranks a word, nothing else changes
+    c = { ts = math.max(Now(), c and c.ts + 1 or 0), how = how }
+    b.claims[me] = c
+    ns.QueueCtrl(ClaimMsg(id, me, c))
+    ns.Print(("You claimed the bounty on %s - %s will pay you."):format(b.target, ns.OrderName(b.from)))
+    ns.RefreshUISoon()
+end
+
+ns.handlers.C = function(sender, id, char, ts, how)
+    ts = tonumber(ts)
+    if not id or not char or char == "" or not ts or (how ~= "kill" and how ~= "said") or not Same(sender, char) then return end
+    local b = Bounties()[id]
+    if not b or b.state ~= "open" or Same(b.from, char) then return end -- an unknown bounty: the claim comes again later
+    b.claims = b.claims or {}
+    local old = b.claims[char]
+    if old and old.ts >= ts then return end
+    b.claims[char] = { ts = ts, how = how }
+    if not old and Same(b.from, Me()) then
+        ns.Print(("|cffff4040%s claims your bounty on %s|r (%s). Pay them in the Bounties tab: /anvil bounty"):format(
+            ns.OrderName(char), b.target, how == "kill" and "the addon saw the kill" or "their word"))
+        if PlaySound then pcall(PlaySound, (SOUNDKIT and SOUNDKIT.READY_CHECK) or 8960) end
+    end
+    ns.RefreshUISoon()
+end
+
+-- A bounty's claims, seen kills first, then oldest first: { { char, how, ts }, ... }
+function ns.BountyClaims(b)
+    local out = {}
+    for char, c in pairs(b.claims or {}) do out[#out + 1] = { char = char, how = c.how, ts = c.ts } end
+    table.sort(out, function(x, y)
+        if x.how ~= y.how then return x.how == "kill" end
+        return x.ts < y.ts
+    end)
+    return out
+end
+
+-- Mail the reward to a claimer; once the mail is sent, the bounty closes as paid.
+function ns.PayBounty(id, char)
+    local b = Bounties()[id]
+    if not b or b.state ~= "open" or not Same(b.from, Me()) then return end
+    local money = ns.BountyAmount(b)
+    if money <= 0 then ns.Print("The reward has no amount - mail them yourself, then click Remove."); return end
+    ns.MailMoney(ns.FullName(char), "Bounty: " .. b.target, money, function()
+        b.state, b.ts, b.paidTo = "removed", math.max(Now(), b.ts + 1), char
+        ns.QueueCtrl(BountyMsg(b))
+        ns.Print(("Bounty on %s paid to %s."):format(b.target, ns.OrderName(char)))
+        ns.RefreshUISoon()
+    end)
+end
+
+-- Open bounties, newest first.
+function ns.BountyList()
+    local out = {}
+    for _, b in pairs(Bounties()) do if b.state == "open" then out[#out + 1] = b end end
+    table.sort(out, function(a, b) return a.ts > b.ts end)
+    return out
+end
+
+-- A player seen nearby, by the names the game gave us. Warns once per target every 5 minutes.
+local ALERT_EVERY = 300
+local alerted = {} -- [lower-case target] = GetTime()
+-- Open bounties on a player, by both their names; nil if none.
+local function OpenOn(first, full)
+    local a, b = Lower(first), Lower(full)
+    if not (Wanted()[a] or Wanted()[b]) then return nil end
+    local hits
+    for _, x in pairs(Bounties()) do
+        local t = Lower(x.target)
+        if x.state == "open" and (t == a or t == b) then hits = hits or {}; hits[#hits + 1] = x end
+    end
+    return hits
+end
+
+local function Spotted(first, full)
+    local hits = OpenOn(first, full)
+    if not hits then return end
+    local key = Lower(hits[1].target)
+    if alerted[key] and GetTime() - alerted[key] < ALERT_EVERY then return end
+    alerted[key] = GetTime()
+    local zone = GetZoneText and GetZoneText() or ""
+    local parts = {}
+    for _, x in ipairs(hits) do
+        x.seen, x.seenZone = Now(), zone
+        parts[#parts + 1] = ns.OrderName(x.from) .. (x.reward ~= "" and (": " .. x.reward) or "")
+    end
+    local msg = ("BOUNTY: %s is nearby!"):format(full)
+    ns.Print(("|cffff4040%s|r  (%s)"):format(msg, table.concat(parts, "; ")))
+    if RaidNotice_AddMessage and RaidWarningFrame then
+        pcall(RaidNotice_AddMessage, RaidWarningFrame, msg, ChatTypeInfo.RAID_WARNING)
+    end
+    if PlaySound then pcall(PlaySound, (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959) end
+    ns.RefreshUISoon()
+end
+
+local function SpottedUnit(unit)
+    local first, full = UnitNames(unit)
+    if first and not UnitIsUnit(unit, "player") then Spotted(first, full) end
+end
+
+-- combat log names are "Name" or "Name-Realm" (or "Name Surname" on Forever)
+local PLAYER_FLAG = COMBATLOG_OBJECT_TYPE_PLAYER or 0x400
+local function LogNames(name, flags)
+    if type(name) ~= "string" or (issecretvalue and issecretvalue(name)) or bit.band(flags or 0, PLAYER_FLAG) == 0 then return end
+    local n = ns.NormalizeName(name)
+    if n then return n:match("^%S+"), n end
+end
+
+local function SpottedLog(name, flags)
+    local first, full = LogNames(name, flags)
+    if first then Spotted(first, full) end
+end
+
+-- PARTY_KILL: someone in my group (or I) landed the killing blow. Everyone in the group claims.
+local function Killed(name, flags)
+    local first, full = LogNames(name, flags)
+    for _, b in ipairs(first and OpenOn(first, full) or {}) do
+        if not Same(b.from, Me()) then ns.ClaimBounty(b.id, "kill") end
+    end
+end
+
+local bountyEv = CreateFrame("Frame")
+for _, name in ipairs({ "NAME_PLATE_UNIT_ADDED", "UPDATE_MOUSEOVER_UNIT", "PLAYER_TARGET_CHANGED", "COMBAT_LOG_EVENT_UNFILTERED" }) do
+    pcall(bountyEv.RegisterEvent, bountyEv, name) -- newer clients don't let addons read the combat log
+end
+bountyEv:SetScript("OnEvent", function(_, event, unit)
+    if not Data() or not next(Wanted()) then return end
+    if event == "NAME_PLATE_UNIT_ADDED" then SpottedUnit(unit)
+    elseif event == "UPDATE_MOUSEOVER_UNIT" then SpottedUnit("mouseover")
+    elseif event == "PLAYER_TARGET_CHANGED" then SpottedUnit("target")
+    elseif CombatLogGetCurrentEventInfo then
+        local _, sub, _, _, srcName, srcFlags, _, _, dstName, dstFlags = CombatLogGetCurrentEventInfo()
+        if sub == "PARTY_KILL" then Killed(dstName, dstFlags) end
+        SpottedLog(srcName, srcFlags)
+        SpottedLog(dstName, dstFlags)
+    end
+end)
+
+---------------------------------------------------------------------------
 -- Announcing (Core.lua calls this on every roll call / heartbeat)
 ---------------------------------------------------------------------------
 function ns.AnnounceGuild()
@@ -678,6 +917,15 @@ function ns.AnnounceGuild()
             Wishes()[id] = nil
         elseif Same(w.from, me) then
             ns.QueueCtrl(WishMsg(w))
+        end
+    end
+    for id, b in pairs(Bounties()) do
+        if (b.state == "removed" and now - b.ts > 3 * 86400) or now - b.ts > 90 * 86400 then
+            Bounties()[id] = nil
+        elseif Same(b.from, me) then
+            ns.QueueCtrl(BountyMsg(b))
+        elseif b.state == "open" and b.claims and b.claims[me] then
+            ns.QueueCtrl(ClaimMsg(id, me, b.claims[me]))
         end
     end
     for id, e in pairs(Events()) do

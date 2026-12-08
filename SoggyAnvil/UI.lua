@@ -133,7 +133,7 @@ local entries = {}
 local profFilter          -- nil = all professions
 local memberFilter        -- a character key: Recipes view shows only their recipes
 local memberChip          -- the "Name  x" tag in the search box while memberFilter is set
-local mode = "recipes"    -- or "members", "orders", "stock", "events", "wishes", "quests", "help"
+local mode = "recipes"    -- or "members", "orders", "stock", "events", "wishes", "bounties", "quests", "help"
 local entriesMode = "recipes" -- the view the current list was built for
 local onlineOnly = false
 local offset = 0
@@ -432,6 +432,16 @@ local HELP = {
         { "Nobody in the guild knows", "important raid recipes nobody has shared, at the bottom of the Wishlist",
           "Click Wish on one to put it on the wishlist." },
     } },
+    { "Bounties", {
+        { "/anvil bounty <name> - <reward>", "put a bounty on a player, e.g. /anvil bounty Gankalot - 50g, camped me in STV",
+          "Everyone in the guild with the addon gets a raid warning when that player comes near (nameplates, target, "
+            .. "mouseover or combat nearby). Use \"target\" as the name for the player you have targeted." },
+        { "Claim and Pay", "kill a bounty target (you or your group) and your claim goes to whoever posted it",
+          "No kill seen (or on a client where addons can't read the combat log)? Click Claim. The poster opens the "
+            .. "Send Mail tab and clicks Pay: the reward from the start of the bounty text (\"50g, ...\") is filled in, "
+            .. "and sending the mail closes the bounty." },
+        { "/anvil bounty", "open the Bounties tab, where you can claim, pay or remove bounties" },
+    } },
     { "Quests", {
         { "Quests tab", "daily, weekly and other time-gated quests, whether you've done them, and when they reset",
           "The addon sees you hand a quest in, so it can only mark quests done while it's running. "
@@ -495,6 +505,12 @@ local function BuildWishEntries(q)
     end
 end
 
+local function BuildBountyEntries(q)
+    for _, b in ipairs(ns.BountyList and ns.BountyList() or {}) do
+        if Matches(q, b.target, b.reward, ns.OrderName(b.from)) then entries[#entries + 1] = { bounty = b } end
+    end
+end
+
 -- Identity of a row, so a refresh can keep the same row at the top of the list.
 local function EntryId(e)
     if not e then return nil end
@@ -503,6 +519,7 @@ local function EntryId(e)
     if e.stock then return "s:" .. e.stock.id end
     if e.event then return "e:" .. e.event.id end
     if e.wish then return "w:" .. e.wish.id end
+    if e.bounty then return "b:" .. e.bounty.id end
     if e.gap then return "g:" .. e.gap end
     if e.help then return "?:" .. e.help[1] end
     if e.quest then return "q:" .. e.quest.key end
@@ -776,6 +793,37 @@ local function UpdateRows()
                     local id = w.id
                     ShowActions(row, { { "Remove", function() ns.RemoveWish(id) end } })
                 end
+            elseif entriesMode == "bounties" then
+                local b = e.bounty
+                row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_Bone_HumanSkull_01")
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText("|cffff4040" .. b.target .. "|r" .. (b.reward ~= "" and ("  " .. b.reward) or ""))
+                row.sub:SetText(Muted("by ") .. ColoredName(b.from))
+                local claims = ns.BountyClaims(b)
+                local status
+                if #claims > 0 then
+                    local names = {}
+                    for j = 1, math.min(3, #claims) do names[j] = ColoredName(claims[j].char) end
+                    status = "|cff5fd35fclaimed by|r " .. table.concat(names, Muted(",") .. " ")
+                elseif b.seen then
+                    status = "seen " .. Ago(b.seen) .. (b.seenZone ~= "" and (" in " .. b.seenZone) or "")
+                else
+                    status = Muted("not seen yet")
+                end
+                row.right:SetText(status .. Muted("  -  posted " .. Ago(b.ts)))
+                local id, me, acts = b.id, ns.MyKey(), {}
+                if ns.SameChar(b.from, me) then
+                    if ns.BountyAmount(b) > 0 then
+                        for j = 1, math.min(4, #claims) do
+                            local char = claims[j].char
+                            acts[#acts + 1] = { "Pay " .. ShortName(char):sub(1, 5), function() ns.PayBounty(id, char) end }
+                        end
+                    end
+                    acts[#acts + 1] = { "Remove", function() ns.RemoveBounty(id) end }
+                elseif not (b.claims and b.claims[me]) then
+                    acts[#acts + 1] = { "Claim", function() ns.ClaimBounty(id, "said") end }
+                end
+                ShowActions(row, acts)
             elseif entriesMode == "quests" then
                 local x = e.quest
                 row.icon.icon:SetTexture(x.icon)
@@ -877,6 +925,8 @@ local function UpdateRows()
             emptyText:SetText("No events coming up.\n\nPost one: /anvil event fri 20:00 Molten Core\n(or today / tomorrow / a date like 2026-12-05)")
         elseif entriesMode == "wishes" then
             emptyText:SetText("The wishlist is empty.\n\nWish for a recipe nobody has: /anvil wish Flask of the Titans\nYou'll see it here when someone learns it.")
+        elseif entriesMode == "bounties" then
+            emptyText:SetText("No bounties.\n\nPut one on a player: /anvil bounty Gankalot - 50g\nThe guild is warned when they come near.")
         elseif entriesMode == "help" then
             emptyText:SetText("No help matches your search.")
         elseif entriesMode == "quests" then
@@ -1156,6 +1206,28 @@ local function RowOnEnter(self)
         GameTooltip:AddLine("Click: whisper " .. ns.OrderName(e.wish.from), 0.6, 0.6, 0.6)
         GameTooltip:Show()
         return
+    elseif mode == "bounties" then
+        local b = e.bounty
+        GameTooltip:SetText("Bounty: " .. b.target, 1, 0.25, 0.25)
+        GameTooltip:AddDoubleLine("Posted by", ns.OrderName(b.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        if b.reward ~= "" then GameTooltip:AddLine(b.reward, 1, 1, 1, true) end
+        local claims = ns.BountyClaims(b)
+        if #claims > 0 then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Claimed by:", C.gold[1], C.gold[2], C.gold[3])
+            for _, c in ipairs(claims) do
+                GameTooltip:AddDoubleLine("  " .. ColoredName(c.char), c.how == "kill" and "kill seen by the addon" or "their word", 1, 1, 1, 0.7, 0.7, 0.7)
+            end
+        end
+        if b.seen then GameTooltip:AddDoubleLine("You last saw them", Ago(b.seen) .. (b.seenZone ~= "" and (", " .. b.seenZone) or ""), 0.8, 0.8, 0.8, 1, 1, 1) end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("You get a raid warning when they come near. Kill them and your claim is sent for you.", 0.8, 0.8, 0.8, true)
+        if ns.SameChar(b.from, ns.MyKey()) and ns.BountyAmount(b) > 0 then
+            GameTooltip:AddLine("Pay: fills in a mail with " .. ns.MoneyText(ns.BountyAmount(b)) .. " (Send Mail tab open); sending it closes the bounty.", 0.6, 0.6, 0.6, true)
+        end
+        if not ns.SameChar(b.from, ns.MyKey()) then GameTooltip:AddLine("Click: whisper " .. ns.OrderName(b.from), 0.6, 0.6, 0.6) end
+        GameTooltip:Show()
+        return
     end
     if mode == "recipes" then
         LinkTooltip(self, e.id and ("spell:" .. e.id), e.name, function(GameTooltip)
@@ -1300,6 +1372,9 @@ local function RowOnClick(self, button)
         local open = ChatFrame_OpenChat or (ChatFrameUtil and ChatFrameUtil.OpenChat)
         if open then open(cmd) end
         return
+    elseif mode == "bounties" then
+        if not ns.SameChar(e.bounty.from, ns.MyKey()) then OpenWhisper(e.bounty.from, ("About the bounty on %s: "):format(e.bounty.target)) end
+        return
     elseif mode == "wishes" then
         if e.wish and not ns.SameChar(e.wish.from, ns.MyKey()) then OpenWhisper(e.wish.from, ("About %s: "):format(e.wish.text)) end
         return
@@ -1428,7 +1503,7 @@ local function UpdateSidebar()
     navButtons.orders.count:SetText(waiting > 0 and ("|cffff7f3f" .. waiting .. "|r") or "")
 
     local items
-    local noList = mode == "stock" or mode == "events" or mode == "wishes" or mode == "help" or mode == "quests"
+    local noList = mode == "stock" or mode == "events" or mode == "wishes" or mode == "bounties" or mode == "help" or mode == "quests"
     profLabel:SetShown(not noList)
     profLabel.line:SetShown(not noList)
     if noList then
@@ -1605,6 +1680,7 @@ local function CreateUI()
         { "stock", "Interface\\Icons\\INV_Misc_Bag_10", "Stock" },
         { "events", "Interface\\Icons\\INV_Misc_Note_06", "Events" },
         { "wishes", "Interface\\Icons\\INV_Misc_Book_11", "Wishlist" },
+        { "bounties", "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", "Bounties" },
         { "quests", "Interface\\Icons\\INV_Misc_Note_02", "Quests" },
         { "help", "Interface\\Icons\\INV_Misc_QuestionMark", "Help" },
     }) do
@@ -1907,6 +1983,8 @@ function ns.UpdateStatus()
         statusText:SetText("Click a section title to fold it   -   Hover for details   -   Click a command to put it in chat")
     elseif mode == "wishes" then
         statusText:SetText("Wish for a recipe nobody knows: /anvil wish <recipe name>")
+    elseif mode == "bounties" then
+        statusText:SetText("Click: whisper whoever posted it   -   New bounty: /anvil bounty <name> - <reward>")
     elseif mode == "quests" then
         statusText:SetText("Hover a quest to see where to go, what it needs and which of your characters have done it")
     elseif mode == "recipes" and memberFilter then
@@ -1956,6 +2034,9 @@ function ns.RefreshUI()
         local n = 0
         for _, e in ipairs(entries) do if e.wish then n = n + 1 end end -- not the "nobody knows" rows
         countText:SetText(("%d wish%s"):format(n, n == 1 and "" or "es"))
+    elseif mode == "bounties" then
+        BuildBountyEntries(q)
+        countText:SetText(("%d bount%s"):format(#entries, #entries == 1 and "y" or "ies"))
     elseif mode == "help" then
         BuildHelpEntries(q)
         countText:SetText("")
