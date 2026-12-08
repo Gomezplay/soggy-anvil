@@ -6,16 +6,26 @@ local ADDON, ns = ...
 ---------------------------------------------------------------------------
 -- Look & layout
 ---------------------------------------------------------------------------
-local W, H = 920, 530
+local W, H = 920, 530           -- default size; drag the bottom-right corner to resize (saved in SoggyAnvilDB.ui)
+local MIN_W, MIN_H = 760, 400
 local HEADER_H, SIDEBAR_W = 52, 186
-local ROW_H, ROWS = 28, 14
+local ROW_H, ROWS, MAX_ROWS = 30, 14, 40 -- ROWS = how many fit the current height (see Relayout)
+local FOOTER_H = 32
 local LIST_TOP = HEADER_H + 54
 local FONT = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
 
 local C = {
     bg       = { 0.050, 0.041, 0.033, 0.97 },
+    bgTop    = { 0.072, 0.058, 0.044, 0.97 },
     header   = { 0.085, 0.066, 0.047, 1 },
+    headerTop = { 0.125, 0.095, 0.064, 1 },
     sidebar  = { 0.066, 0.053, 0.040, 1 },
+    sidebarEnd = { 0.052, 0.042, 0.032, 1 },
+    btn      = { 0.11, 0.085, 0.06, 1 },
+    btnTop   = { 0.17, 0.13, 0.085, 1 },
+    btnHot   = { 0.18, 0.135, 0.08, 1 },
+    btnHotTop = { 0.27, 0.20, 0.11, 1 },
+    iconBorder = { 0.36, 0.28, 0.16, 1 },
     border   = { 0.42, 0.32, 0.17, 1 },
     gold     = { 1.00, 0.78, 0.36 },
     goldDim  = { 0.78, 0.62, 0.34 },
@@ -91,6 +101,51 @@ local function Text(parent, size, color, justify)
     return fs
 end
 
+-- A color fade across a texture: "VERTICAL" goes bottom (from) to top (to), "HORIZONTAL" left to right.
+-- Every supported client has SetGradient(orientation, color, color); if one doesn't, the texture stays a flat `to`.
+local function Gradient(t, orientation, from, to)
+    t:SetColorTexture(1, 1, 1, 1)
+    local ok = CreateColor and pcall(t.SetGradient, t, orientation,
+        CreateColor(from[1], from[2], from[3], from[4] or 1), CreateColor(to[1], to[2], to[3], to[4] or 1))
+    if not ok then t:SetColorTexture(to[1], to[2], to[3], to[4] or 1) end
+    return t
+end
+
+local function GradTex(parent, layer, orientation, from, to, sub)
+    return Gradient(parent:CreateTexture(nil, layer or "BACKGROUND", nil, sub), orientation, from, to)
+end
+
+-- A window or popup: soft shadow, a body a little lighter at the top, a border and a faint top highlight.
+local function Panel(f, borderColor)
+    for i, a in ipairs({ 0.10, 0.16, 0.24 }) do -- three layers of shadow, each smaller and darker
+        local s = Tex(f, "BACKGROUND", { 0, 0, 0, a }, -8)
+        local d = 10 - i * 3
+        s:SetPoint("TOPLEFT", -d, d - 2)
+        s:SetPoint("BOTTOMRIGHT", d, -d - 2)
+    end
+    GradTex(f, "BACKGROUND", "VERTICAL", C.bg, C.bgTop, -7):SetAllPoints()
+    Border(f, borderColor or C.border)
+    local shine = Tex(f, "BORDER", { 1, 0.9, 0.7, 0.07 })
+    shine:SetPoint("TOPLEFT", 1, -1); shine:SetPoint("TOPRIGHT", -1, -1); shine:SetHeight(1)
+end
+
+-- A line that fades out toward both ends (for headers and dividers).
+local function FadeLine(parent, color, alpha, layer)
+    local l = GradTex(parent, layer or "ARTWORK", "HORIZONTAL", { color[1], color[2], color[3], 0 }, { color[1], color[2], color[3], alpha })
+    local r = GradTex(parent, layer or "ARTWORK", "HORIZONTAL", { color[1], color[2], color[3], alpha }, { color[1], color[2], color[3], 0 })
+    l:SetHeight(1); r:SetHeight(1)
+    local line = { l = l, r = r }
+    -- along the parent's bottom edge, y up from it, from lx (left inset) to rx (right inset, negative)
+    function line:Place(lx, y, rx)
+        l:ClearAllPoints(); r:ClearAllPoints()
+        l:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", lx, y)
+        l:SetPoint("BOTTOMRIGHT", parent, "BOTTOM", 0, y)
+        r:SetPoint("BOTTOMLEFT", parent, "BOTTOM", 0, y)
+        r:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", rx, y)
+    end
+    return line
+end
+
 local function IconBox(parent, size)
     local holder = CreateFrame("Frame", nil, parent)
     holder:SetSize(size, size)
@@ -100,27 +155,38 @@ local function IconBox(parent, size)
     icon:SetPoint("BOTTOMRIGHT", -1, 1)
     icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
     holder.icon = icon
-    Border(holder, { 0.30, 0.24, 0.14, 1 })
+    Border(holder, C.iconBorder)
+    -- a soft dark edge inside the frame, so icons look set in rather than pasted on
+    local inner = holder:CreateTexture(nil, "OVERLAY")
+    inner:SetPoint("TOPLEFT", 1, -1); inner:SetPoint("BOTTOMRIGHT", -1, 1)
+    Gradient(inner, "VERTICAL", { 0, 0, 0, 0.35 }, { 0, 0, 0, 0 })
     return holder
+end
+
+-- A button background: lighter at the top, brighter while the mouse is over it.
+local function PaintButton(bg, hot)
+    if hot then Gradient(bg, "VERTICAL", C.btnHot, C.btnHotTop) else Gradient(bg, "VERTICAL", C.btn, C.btnTop) end
 end
 
 local function FlatButton(parent, w, h, label)
     local b = CreateFrame("Button", nil, parent)
     b:SetSize(w, h)
-    b.bg = Tex(b, "BACKGROUND", { 0.13, 0.10, 0.07, 1 })
+    b.bg = b:CreateTexture(nil, "BACKGROUND")
     b.bg:SetAllPoints()
+    PaintButton(b.bg, false)
     Border(b, C.border)
     b.label = Text(b, 12, C.gold, "CENTER")
     b.label:SetPoint("CENTER", 0, 0)
     b.label:SetText(label)
-    b:SetScript("OnEnter", function(self) self.bg:SetColorTexture(0.20, 0.15, 0.09, 1); self:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
-    b:SetScript("OnLeave", function(self) self.bg:SetColorTexture(0.13, 0.10, 0.07, 1); self:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
+    b:SetScript("OnEnter", function(self) PaintButton(self.bg, true); self:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
+    b:SetScript("OnLeave", function(self) PaintButton(self.bg, false); self:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
     b:SetScript("OnMouseDown", function(self) self.label:SetPoint("CENTER", 1, -1) end)
     b:SetScript("OnMouseUp", function(self) self.label:SetPoint("CENTER", 0, 0) end)
     return b
 end
 
-ns.Skin = { C = C, Tex = Tex, Border = Border, Text = Text, FlatButton = FlatButton }
+ns.Skin = { C = C, Tex = Tex, Border = Border, Text = Text, FlatButton = FlatButton, Panel = Panel,
+    PaintButton = PaintButton, Gradient = Gradient }
 
 ---------------------------------------------------------------------------
 -- State
@@ -131,7 +197,7 @@ local entries = {}
 local profFilter          -- nil = all professions
 local memberFilter        -- a character key: Recipes view shows only their recipes
 local memberChip          -- the "Name  x" tag in the search box while memberFilter is set
-local mode = "recipes"    -- or "members", "orders", "stock", "events", "wishes", "quests", "help"
+local mode = "recipes"    -- or "members", "orders", "stock", "events", "wishes", "bounties", "quests", "help"
 local entriesMode = "recipes" -- the view the current list was built for
 local onlineOnly = false
 local offset = 0
@@ -291,7 +357,9 @@ local function BuildMemberEntries(q)
             end
             table.sort(profs)
             if #profs > 0 then
-                local ok = Matches(q, ShortName(v.key), table.concat(ns.AttunedNames and ns.AttunedNames(v.c) or {}, " "))
+                local main = ns.MainOf(v.key)
+                local ok = Matches(q, ShortName(v.key), main and ShortName(main),
+                    table.concat(ns.AttunedNames and ns.AttunedNames(v.c) or {}, " "))
                 if not ok then
                     for _, prof in ipairs(profs) do
                         if prof:lower():find(q, 1, true) then ok = true; break end
@@ -374,21 +442,31 @@ local HELP = {
         { "/anvil", "open or close this window", "The anvil button on the minimap does the same. Drag it to move it." },
         { "/anvil search <text>", "open the window and search for a recipe, member or profession" },
         { "/anvil help", "this page" },
+        { "Resize the window", "drag the bottom-right corner (double-click it for the default size)" },
     } },
     { "Recipes and members", {
         { "Click a recipe", "whisper someone online who can craft it (the item is linked)" },
         { "Right-click a recipe", "order it: how many, from whom, a note and a price" },
         { "Shift-click a recipe", "link it in chat" },
         { "Hover a recipe", "who can craft it, their cooldowns, the materials you have (bags and bank) and what they cost" },
+        { "Hover any item", "bags, chat links, auction house: \"Guild crafters\" lists who can make it, online first" },
         { "Members: click someone", "show all their recipes (Backspace or the name tag to go back)" },
         { "Members: search Onyxia", "lists who is attuned (Molten Core, BWL, Naxxramas, keys...)",
           "Attunements are detected automatically. Hover a member to see theirs." },
+        { "/anvil main", "make this character your main; your other characters show as its alts",
+          "Until you do, the first character you log in with is the main. Each alt is linked once it has logged in. "
+            .. "Searching a main's name in Members lists their alts too." },
+        { "Hover a recipe: missing materials", "shows who has them in shared stock" },
+        { "Cooldown ready", "you're told in chat when a transmute or Mooncloth on any of your characters is ready",
+          "Once per cooldown. It needs the profession window opened after using it, so the addon knows the time." },
     } },
     { "Orders", {
         { "/anvil orders", "open the Orders tab: waiting on you, your queue, your orders, guild orders" },
         { "/anvil need 20 <item>", "ask the guild for materials (shift-click the item)",
           "Anyone can accept it and mail it to you. You can also right-click an item in the Stock tab." },
         { "Accept, Crafted, Mailed", "the crafter's steps; the buyer clicks Got it when it arrives" },
+        { "Done", "close an order that was handed over another way, like a trade",
+          "Buyer or crafter can click it once someone has taken the order. Finished orders stay in the list for 24 hours, then clear." },
         { "Paid", "mark an order as paid (the crafter can click Unpaid to undo)",
           "If the order has a price, the mailbox panel has a \"pay\" row that fills in the gold. Sending it marks the order paid." },
         { "The mailbox panel", "open Send Mail and click a row: name, subject and items are filled in",
@@ -403,14 +481,30 @@ local HELP = {
     { "Events", {
         { "/anvil event fri 20:00 Molten Core", "post an event (today, tomorrow, mon..sun or 2026-12-05)",
           "Leave the day out for today (or tomorrow if that time has passed). Everyone signs up in the Events tab." },
+        { "/anvil event weekly fri 20:00 MC", "a weekly event: next week's is posted when this one starts",
+          "It's posted by the organizer's addon, so they need to log in. \"Stop weekly\" on the event ends the series." },
         { "Tank, Heal, DPS, Can't", "sign up in the Events tab (click another role to change)",
-          "You get a reminder 15 minutes before. The organizer can Cancel the event." },
+          "You get a reminder 15 minutes before, with any consumables you're short on. The organizer can Cancel the event." },
+        { "Raid events", "titles with MC, Ony, BWL or Naxx show who isn't attuned, and your consumables",
+          "Hover the event. Attunements come from each member's saved data; anyone without it isn't listed." },
         { "/anvil events", "open the Events tab" },
     } },
     { "Wishlist", {
         { "/anvil wish <recipe>", "ask for someone in the guild to learn a recipe",
           "The Wishlist tab shows \"known by ...\" as soon as someone sharing recipes has it." },
         { "/anvil wish", "open the Wishlist tab" },
+        { "Nobody in the guild knows", "important raid recipes nobody has shared, at the bottom of the Wishlist",
+          "Click Wish on one to put it on the wishlist." },
+    } },
+    { "Bounties", {
+        { "/anvil bounty <name> - <reward>", "put a bounty on a player, e.g. /anvil bounty Gankalot - 50g, camped me in STV",
+          "Everyone in the guild with the addon gets a raid warning when that player comes near (nameplates, target, "
+            .. "mouseover or combat nearby). Use \"target\" as the name for the player you have targeted." },
+        { "Claim and Pay", "kill a bounty target (you or your group) and your claim goes to whoever posted it",
+          "No kill seen (or on a client where addons can't read the combat log)? Click Claim. The poster opens the "
+            .. "Send Mail tab and clicks Pay: the reward from the start of the bounty text (\"50g, ...\") is filled in, "
+            .. "and sending the mail closes the bounty." },
+        { "/anvil bounty", "open the Bounties tab, where you can claim, pay or remove bounties" },
     } },
     { "Quests", {
         { "Quests tab", "daily, weekly and other time-gated quests, whether you've done them, and when they reset",
@@ -464,6 +558,21 @@ local function BuildWishEntries(q)
     for _, x in ipairs(ns.WishList and ns.WishList() or {}) do
         if Matches(q, x.w.text, ns.OrderName(x.w.from)) then entries[#entries + 1] = { wish = x.w, learned = x.learned } end
     end
+    -- important recipes nobody in the guild knows (Guild.lua's list)
+    local gaps = {}
+    for _, name in ipairs(ns.GapList and ns.GapList() or {}) do
+        if Matches(q, name) then gaps[#gaps + 1] = { gap = name } end
+    end
+    if #gaps > 0 then
+        entries[#entries + 1] = { header = "Nobody in the guild knows", key = "gaps", count = #gaps }
+        for _, e in ipairs(gaps) do entries[#entries + 1] = e end
+    end
+end
+
+local function BuildBountyEntries(q)
+    for _, b in ipairs(ns.BountyList and ns.BountyList() or {}) do
+        if Matches(q, b.target, b.reward, ns.OrderName(b.from)) then entries[#entries + 1] = { bounty = b } end
+    end
 end
 
 -- Identity of a row, so a refresh can keep the same row at the top of the list.
@@ -474,6 +583,8 @@ local function EntryId(e)
     if e.stock then return "s:" .. e.stock.id end
     if e.event then return "e:" .. e.event.id end
     if e.wish then return "w:" .. e.wish.id end
+    if e.bounty then return "b:" .. e.bounty.id end
+    if e.gap then return "g:" .. e.gap end
     if e.help then return "?:" .. e.help[1] end
     if e.quest then return "q:" .. e.quest.key end
     if e.crafters then return "r:" .. e.prof .. "\1" .. tostring(e.name) end
@@ -594,11 +705,13 @@ local function UpdateRows()
             row.right:SetPoint("RIGHT", -10, 0)
             row.right:SetJustifyH("RIGHT")
             row.icon:Show(); row.isHeader = nil
+            row.headLine:Hide()
             for _, pip in ipairs(row.pips) do pip:Hide() end
             row.sub:SetPoint("LEFT", row.name, "RIGHT", 8, 0)
             if e.header then
                 -- a section title inside the list
                 row.isHeader = true
+                row.headLine:Show()
                 row.stripe:Hide()
                 row.icon:Hide()
                 local fold = e.helpSection and (e.collapsed and "|cffffc75c+|r  " or "|cffffc75c-|r  ") or ""
@@ -693,10 +806,13 @@ local function UpdateRows()
                 row.sub:SetText(started and Muted("started " .. date("%H:%M", ev.when)) or ("|cffffc75c" .. date("%a %d %b %H:%M", ev.when) .. "|r"))
                 local roster = ns.EventRoster(ev)
                 local mine = ev.signups[me]
+                if ev.weekly then row.sub:SetText(row.sub:GetText() .. Muted("  weekly")) end
                 local parts = {
                     ("%d tank  %d heal  %d dps"):format(#roster.tank, #roster.heal, #roster.dps),
-                    mine and ("you: |cff5fd35f" .. ns.ROLE_NAMES[mine.role] .. "|r") or (not cancelled and "|cffffc75cnot signed up|r" or nil),
                 }
+                local unattuned = ns.NotAttuned(ev)
+                if #unattuned > 0 and not cancelled then parts[#parts + 1] = ("|cffff7f3f%d not attuned|r"):format(#unattuned) end
+                parts[#parts + 1] = mine and ("you: |cff5fd35f" .. ns.ROLE_NAMES[mine.role] .. "|r") or (not cancelled and "|cffffc75cnot signed up|r" or nil)
                 row.right:SetText(table.concat(parts, Muted("  -  ")))
                 local acts = {}
                 if not cancelled and not started then
@@ -711,9 +827,19 @@ local function UpdateRows()
                     if organizer then
                         local id = ev.id
                         acts[#acts + 1] = { "Cancel", function() ns.CancelEvent(id) end }
+                        if ev.weekly then acts[#acts + 1] = { "Stop weekly", function() ns.StopWeekly(id) end } end
                     end
                 end
                 ShowActions(row, acts)
+            elseif entriesMode == "wishes" and e.gap then
+                row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_QuestionMark")
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText(Muted(e.gap))
+                row.sub:SetText("")
+                row.right:SetText(Muted("nobody knows it"))
+                local name = e.gap
+                ShowActions(row, { { "Wish", function() ns.AddWish(name) end } })
+                row.hoverActs = true
             elseif entriesMode == "wishes" then
                 local w = e.wish
                 row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_Book_11")
@@ -733,6 +859,37 @@ local function UpdateRows()
                     local id = w.id
                     ShowActions(row, { { "Remove", function() ns.RemoveWish(id) end } })
                 end
+            elseif entriesMode == "bounties" then
+                local b = e.bounty
+                row.icon.icon:SetTexture("Interface\\Icons\\INV_Misc_Bone_HumanSkull_01")
+                row.icon.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                row.name:SetText("|cffff4040" .. b.target .. "|r" .. (b.reward ~= "" and ("  " .. b.reward) or ""))
+                row.sub:SetText(Muted("by ") .. ColoredName(b.from))
+                local claims = ns.BountyClaims(b)
+                local status
+                if #claims > 0 then
+                    local names = {}
+                    for j = 1, math.min(3, #claims) do names[j] = ColoredName(claims[j].char) end
+                    status = "|cff5fd35fclaimed by|r " .. table.concat(names, Muted(",") .. " ")
+                elseif b.seen then
+                    status = "seen " .. Ago(b.seen) .. (b.seenZone ~= "" and (" in " .. b.seenZone) or "")
+                else
+                    status = Muted("not seen yet")
+                end
+                row.right:SetText(status .. Muted("  -  posted " .. Ago(b.ts)))
+                local id, me, acts = b.id, ns.MyKey(), {}
+                if ns.SameChar(b.from, me) then
+                    if ns.BountyAmount(b) > 0 then
+                        for j = 1, math.min(4, #claims) do
+                            local char = claims[j].char
+                            acts[#acts + 1] = { "Pay " .. ShortName(char):sub(1, 5), function() ns.PayBounty(id, char) end }
+                        end
+                    end
+                    acts[#acts + 1] = { "Remove", function() ns.RemoveBounty(id) end }
+                elseif not (b.claims and b.claims[me]) then
+                    acts[#acts + 1] = { "Claim", function() ns.ClaimBounty(id, "said") end }
+                end
+                ShowActions(row, acts)
             elseif entriesMode == "quests" then
                 local x = e.quest
                 row.icon.icon:SetTexture(x.icon)
@@ -792,6 +949,8 @@ local function UpdateRows()
                 row.name:SetText(ColoredName(e.key))
                 local peer = ns.PeerOf(e.key)
                 local sub = ns.IsOnline(e.key) and "|cff5fd35fOnline|r" or "Offline"
+                local main = ns.MainOf(e.key)
+                if main then sub = sub .. Muted("  alt of ") .. ColoredName(main) end
                 if e.key == ns.MyKey() then
                     sub = sub .. "  |c" .. MUTED_HEX .. "(you)|r"
                 elseif peer then
@@ -832,6 +991,8 @@ local function UpdateRows()
             emptyText:SetText("No events coming up.\n\nPost one: /anvil event fri 20:00 Molten Core\n(or today / tomorrow / a date like 2026-12-05)")
         elseif entriesMode == "wishes" then
             emptyText:SetText("The wishlist is empty.\n\nWish for a recipe nobody has: /anvil wish Flask of the Titans\nYou'll see it here when someone learns it.")
+        elseif entriesMode == "bounties" then
+            emptyText:SetText("No bounties.\n\nPut one on a player: /anvil bounty Gankalot - 50g\nThe guild is warned when they come near.")
         elseif entriesMode == "help" then
             emptyText:SetText("No help matches your search.")
         elseif entriesMode == "quests" then
@@ -880,6 +1041,68 @@ if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and TooltipD
 else
     for _, script in ipairs({ "OnTooltipSetSpell", "OnTooltipSetItem" }) do
         if GameTooltip:HasScript(script) then GameTooltip:HookScript(script, OnTooltipBuilt) end
+    end
+end
+
+-- "Who can craft this" on every item tooltip (bags, chat links, auction house...).
+-- The index maps item ID and lower-case recipe name to the guildmates who know it; matching by name
+-- too covers clients that can't tell what a recipe makes. Core clears it whenever data changes.
+local craftIndex
+function ns.ClearCraftIndex() craftIndex = nil end
+
+local function CraftIndex()
+    if craftIndex then return craftIndex end
+    local idx = {}
+    local function add(k, key)
+        if not k then return end
+        idx[k] = idx[k] or {}
+        idx[k][key] = true
+    end
+    for _, v in ipairs(ns.VisibleChars()) do
+        for _, p in pairs(v.c.profs) do
+            for _, tok in ipairs(p.recipes or {}) do
+                if type(tok) == "number" then
+                    add(ns.RecipeProduct(tok), v.key)
+                    local n = ns.SpellName(tok)
+                    add(n and n:lower(), v.key)
+                elseif type(tok) == "string" then
+                    add(tok:lower(), v.key)
+                end
+            end
+        end
+    end
+    if ns.guild then craftIndex = idx end -- before the guild is known the list is empty: don't keep it
+    return idx
+end
+
+local MAX_TIP_CRAFTERS = 6
+local function AddCrafters(tooltip)
+    if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then return end -- not the comparison tooltips
+    if tooltip == GameTooltip and tipExtra and tooltip:GetOwner() == tipOwner then return end -- our rows list them already
+    local ok, name, link = pcall(tooltip.GetItem, tooltip)
+    if not ok or type(link) ~= "string" then return end
+    local ok2, id = pcall(string.match, link, "item:(%d+)")
+    local ok3, lname = pcall(string.lower, name or "")
+    local idx = CraftIndex()
+    local seen, keys = {}, {}
+    for _, set in ipairs({ ok2 and idx[tonumber(id)] or {}, ok3 and idx[lname] or {} }) do
+        for key in pairs(set) do
+            if not seen[key] then seen[key] = true; keys[#keys + 1] = key end
+        end
+    end
+    if #keys == 0 then return end
+    table.sort(keys, SortCrafters)
+    local names = {}
+    for i = 1, math.min(#keys, MAX_TIP_CRAFTERS) do names[i] = ColoredName(keys[i]) end
+    local more = #keys > MAX_TIP_CRAFTERS and ("  |c%s+%d more|r"):format(MUTED_HEX, #keys - MAX_TIP_CRAFTERS) or ""
+    tooltip:AddLine("|cffffc75cGuild crafters:|r " .. table.concat(names, ", ") .. more, 1, 1, 1, true)
+end
+
+if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType then
+    TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, AddCrafters)
+else
+    for _, tt in ipairs({ GameTooltip, ItemRefTooltip }) do
+        if tt and tt:HasScript("OnTooltipSetItem") then tt:HookScript("OnTooltipSetItem", AddCrafters) end
     end
 end
 
@@ -965,6 +1188,28 @@ local function RowOnEnter(self)
                 GameTooltip:AddLine(table.concat(names, ", "), 1, 1, 1, true)
             end
         end
+        local unattuned, raid = ns.NotAttuned(ev)
+        if #unattuned > 0 then
+            local names = {}
+            for j, key in ipairs(unattuned) do names[j] = ColoredName(key) end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(("Not attuned to %s (%d)"):format(raid.name, #unattuned), 1, 0.5, 0.25)
+            GameTooltip:AddLine(table.concat(names, ", "), 1, 1, 1, true)
+        end
+        local consumes = ns.ConsumeCheck(raid and raid.key)
+        if consumes then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Your consumables (have / suggested):", C.gold[1], C.gold[2], C.gold[3])
+            for _, x in ipairs(consumes) do
+                local enough = x.have >= x.need
+                GameTooltip:AddDoubleLine("  " .. x.name, ("%d / %d"):format(x.have, x.need),
+                    1, 1, 1, enough and 0.37 or 1, enough and 0.83 or 0.45, enough and 0.37 or 0.45)
+            end
+        end
+        if ev.weekly then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Weekly: next week's is posted when this one starts.", 0.8, 0.8, 0.8, true)
+        end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Click: whisper the organizer", 0.6, 0.6, 0.6)
         GameTooltip:Show()
@@ -1008,6 +1253,13 @@ local function RowOnEnter(self)
         end
         GameTooltip:Show()
         return
+    elseif mode == "wishes" and e.gap then
+        GameTooltip:SetText(e.gap, 1, 1, 1)
+        GameTooltip:AddLine("A recipe raiding guilds usually want, and nobody here has shared it.", 0.8, 0.8, 0.8, true)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Wish: put it on the wishlist", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+        return
     elseif mode == "wishes" then
         GameTooltip:SetText(e.wish.text, 1, 1, 1)
         GameTooltip:AddDoubleLine("Wished by", ns.OrderName(e.wish.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
@@ -1018,6 +1270,28 @@ local function RowOnEnter(self)
         end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Click: whisper " .. ns.OrderName(e.wish.from), 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+        return
+    elseif mode == "bounties" then
+        local b = e.bounty
+        GameTooltip:SetText("Bounty: " .. b.target, 1, 0.25, 0.25)
+        GameTooltip:AddDoubleLine("Posted by", ns.OrderName(b.from), C.gold[1], C.gold[2], C.gold[3], 1, 1, 1)
+        if b.reward ~= "" then GameTooltip:AddLine(b.reward, 1, 1, 1, true) end
+        local claims = ns.BountyClaims(b)
+        if #claims > 0 then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Claimed by:", C.gold[1], C.gold[2], C.gold[3])
+            for _, c in ipairs(claims) do
+                GameTooltip:AddDoubleLine("  " .. ColoredName(c.char), c.how == "kill" and "kill seen by the addon" or "their word", 1, 1, 1, 0.7, 0.7, 0.7)
+            end
+        end
+        if b.seen then GameTooltip:AddDoubleLine("You last saw them", Ago(b.seen) .. (b.seenZone ~= "" and (", " .. b.seenZone) or ""), 0.8, 0.8, 0.8, 1, 1, 1) end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("You get a raid warning when they come near. Kill them and your claim is sent for you.", 0.8, 0.8, 0.8, true)
+        if ns.SameChar(b.from, ns.MyKey()) and ns.BountyAmount(b) > 0 then
+            GameTooltip:AddLine("Pay: fills in a mail with " .. ns.MoneyText(ns.BountyAmount(b)) .. " (Send Mail tab open); sending it closes the bounty.", 0.6, 0.6, 0.6, true)
+        end
+        if not ns.SameChar(b.from, ns.MyKey()) then GameTooltip:AddLine("Click: whisper " .. ns.OrderName(b.from), 0.6, 0.6, 0.6) end
         GameTooltip:Show()
         return
     end
@@ -1032,7 +1306,9 @@ local function RowOnEnter(self)
             local right = p and ((p.skill or 0) .. "/" .. (p.max or 0)) or ""
             local cd = c and c.cds and c.cds[e.id or e.name]
             if cd then right = ns.CooldownText(cd) .. "   " .. right end
-            GameTooltip:AddDoubleLine("  " .. ColoredName(key), right, 1, 1, 1, 0.7, 0.7, 0.7)
+            local main = ns.MainOf(key)
+            local alt = main and (Muted(" (alt of ") .. ColoredName(main) .. Muted(")")) or ""
+            GameTooltip:AddDoubleLine("  " .. ColoredName(key) .. alt, right, 1, 1, 1, 0.7, 0.7, 0.7)
         end
         local mats = e.id and ns.RecipeMaterials and ns.RecipeMaterials(e.id, 1)
         if mats and #mats > 0 then
@@ -1048,6 +1324,11 @@ local function RowOnEnter(self)
                 if m.price then right = right .. Muted("  " .. ns.MoneyText(m.price)) end
                 GameTooltip:AddDoubleLine("  " .. m.name, right,
                     1, 1, 1, enough and 0.37 or 0.7, enough and 0.83 or 0.7, enough and 0.37 or 0.7)
+                if not enough then
+                    local holders, names = ns.StockHolders(m.id), {}
+                    for j = 1, math.min(3, #holders) do names[j] = ColoredName(holders[j].key) .. Muted(" " .. holders[j].n) end
+                    if #names > 0 then GameTooltip:AddLine("      " .. Muted("in guild stock: ") .. table.concat(names, Muted(", "))) end
+                end
             end
             if priced > 0 then
                 GameTooltip:AddDoubleLine("  Cost to craft" .. (priced < #mats and " (some prices unknown)" or ""),
@@ -1075,6 +1356,17 @@ local function RowOnEnter(self)
         if e.noData then
             GameTooltip:AddLine("Has The Soggy Anvil but hasn't shared recipes yet.", 1, 1, 1, true)
             GameTooltip:AddLine("They need to open their profession windows once.", 0.8, 0.8, 0.8, true)
+        end
+        local main = ns.MainOf(e.key)
+        local alts = ns.AltsOf(main or e.key)
+        if main or #alts > 0 then
+            GameTooltip:AddLine(" ")
+            if main then GameTooltip:AddLine("Alt of " .. ColoredName(main), C.gold[1], C.gold[2], C.gold[3]) end
+            local names = {}
+            for _, key in ipairs(alts) do if key ~= e.key then names[#names + 1] = ColoredName(key) end end
+            if #names > 0 then
+                GameTooltip:AddLine((main and "Other alts: " or "Alts: ") .. table.concat(names, ", "), C.gold[1], C.gold[2], C.gold[3], true)
+            end
         end
         local attuned = ns.AttunedNames and ns.AttunedNames(e.c) or {}
         if #attuned > 0 then
@@ -1146,8 +1438,11 @@ local function RowOnClick(self, button)
         local open = ChatFrame_OpenChat or (ChatFrameUtil and ChatFrameUtil.OpenChat)
         if open then open(cmd) end
         return
+    elseif mode == "bounties" then
+        if not ns.SameChar(e.bounty.from, ns.MyKey()) then OpenWhisper(e.bounty.from, ("About the bounty on %s: "):format(e.bounty.target)) end
+        return
     elseif mode == "wishes" then
-        if not ns.SameChar(e.wish.from, ns.MyKey()) then OpenWhisper(e.wish.from, ("About %s: "):format(e.wish.text)) end
+        if e.wish and not ns.SameChar(e.wish.from, ns.MyKey()) then OpenWhisper(e.wish.from, ("About %s: "):format(e.wish.text)) end
         return
     end
     if mode == "orders" then
@@ -1224,10 +1519,13 @@ local function NavButton(parent, icon, label, h)
     h = h or NAV_H
     local b = CreateFrame("Button", nil, parent)
     b:SetSize(SIDEBAR_W - 16, h)
-    b.sel = Tex(b, "BACKGROUND", C.selected); b.sel:SetAllPoints(); b.sel:Hide()
-    b.hov = Tex(b, "BACKGROUND", C.hover, 1); b.hov:SetAllPoints(); b.hov:Hide()
+    local sel, hov = C.selected, C.hover
+    b.sel = GradTex(b, "BACKGROUND", "HORIZONTAL", { sel[1], sel[2], sel[3], sel[4] * 1.8 }, { sel[1], sel[2], sel[3], 0 })
+    b.sel:SetAllPoints(); b.sel:Hide()
+    b.hov = GradTex(b, "BACKGROUND", "HORIZONTAL", { hov[1], hov[2], hov[3], hov[4] * 1.5 }, { hov[1], hov[2], hov[3], 0 }, 1)
+    b.hov:SetAllPoints(); b.hov:Hide()
     b.bar = Tex(b, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 1 })
-    b.bar:SetPoint("TOPLEFT"); b.bar:SetPoint("BOTTOMLEFT"); b.bar:SetWidth(2); b.bar:Hide()
+    b.bar:SetPoint("TOPLEFT", 0, -3); b.bar:SetPoint("BOTTOMLEFT", 0, 3); b.bar:SetWidth(3); b.bar:Hide()
     b.icon = b:CreateTexture(nil, "ARTWORK")
     b.icon:SetSize(h - 6, h - 6)
     b.icon:SetPoint("LEFT", 10, 0)
@@ -1274,7 +1572,7 @@ local function UpdateSidebar()
     navButtons.orders.count:SetText(waiting > 0 and ("|cffff7f3f" .. waiting .. "|r") or "")
 
     local items
-    local noList = mode == "stock" or mode == "events" or mode == "wishes" or mode == "help" or mode == "quests"
+    local noList = mode == "stock" or mode == "events" or mode == "wishes" or mode == "bounties" or mode == "help" or mode == "quests"
     profLabel:SetShown(not noList)
     profLabel.line:SetShown(not noList)
     if noList then
@@ -1357,7 +1655,8 @@ end
 ---------------------------------------------------------------------------
 local function CreateUI()
     frame = CreateFrame("Frame", "SoggyAnvilFrame", UIParent)
-    frame:SetSize(W, H)
+    local saved = ns.DB() and ns.DB().ui
+    frame:SetSize(saved and saved.w or W, saved and saved.h or H)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("HIGH")
     frame:SetToplevel(true)
@@ -1367,12 +1666,7 @@ local function CreateUI()
     frame:Hide()
     tinsert(UISpecialFrames, "SoggyAnvilFrame")
 
-    -- soft shadow + body
-    local shadow = Tex(frame, "BACKGROUND", { 0, 0, 0, 0.45 }, -8)
-    shadow:SetPoint("TOPLEFT", -6, 6)
-    shadow:SetPoint("BOTTOMRIGHT", 6, -6)
-    Tex(frame, "BACKGROUND", C.bg, -7):SetAllPoints()
-    Border(frame, C.border)
+    Panel(frame)
 
     -- header
     local header = CreateFrame("Frame", nil, frame)
@@ -1383,18 +1677,21 @@ local function CreateUI()
     header:RegisterForDrag("LeftButton")
     header:SetScript("OnDragStart", function() frame:StartMoving() end)
     header:SetScript("OnDragStop", function() frame:StopMovingOrSizing() end)
-    Tex(header, "BACKGROUND", C.header):SetAllPoints()
-    local glow = Tex(header, "BORDER", { C.gold[1], C.gold[2], C.gold[3], 0.06 })
+    GradTex(header, "BACKGROUND", "VERTICAL", C.header, C.headerTop):SetAllPoints()
+    local glow = GradTex(header, "BORDER", "VERTICAL", { C.gold[1], C.gold[2], C.gold[3], 0 }, { C.gold[1], C.gold[2], C.gold[3], 0.07 })
     glow:SetPoint("TOPLEFT"); glow:SetPoint("TOPRIGHT"); glow:SetHeight(HEADER_H / 2)
-    local line = Tex(header, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.55 })
-    line:SetPoint("BOTTOMLEFT"); line:SetPoint("BOTTOMRIGHT"); line:SetHeight(1)
+    local base = Tex(header, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.45 })
+    base:SetPoint("BOTTOMLEFT"); base:SetPoint("BOTTOMRIGHT"); base:SetHeight(1)
+    FadeLine(header, C.gold, 0.9, "OVERLAY"):Place(0, 0, 0) -- bright in the middle, over the dim base line
 
     local logo = IconBox(header, 34)
     logo:SetPoint("LEFT", 12, 0)
     logo.icon:SetTexture("Interface\\Icons\\Trade_BlackSmithing")
     logo:SetBorderColor(C.gold[1], C.gold[2], C.gold[3], 0.8)
 
-    local title = Text(header, 18, C.gold)
+    local title = Text(header, 19, C.gold)
+    title:SetShadowOffset(1, -2)
+    title:SetShadowColor(0, 0, 0, 1)
     title:SetPoint("TOPLEFT", logo, "TOPRIGHT", 10, -1)
     title:SetText("The Soggy Anvil")
 
@@ -1429,7 +1726,7 @@ local function CreateUI()
     sidebar:SetPoint("TOPLEFT", 1, -(HEADER_H + 1))
     sidebar:SetPoint("BOTTOMLEFT", 1, 1)
     sidebar:SetWidth(SIDEBAR_W)
-    Tex(sidebar, "BACKGROUND", C.sidebar):SetAllPoints()
+    GradTex(sidebar, "BACKGROUND", "VERTICAL", C.sidebarEnd, C.sidebar):SetAllPoints()
     local sep = Tex(sidebar, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.6 })
     sep:SetPoint("TOPRIGHT"); sep:SetPoint("BOTTOMRIGHT"); sep:SetWidth(1)
 
@@ -1450,6 +1747,7 @@ local function CreateUI()
         { "stock", "Interface\\Icons\\INV_Misc_Bag_10", "Stock" },
         { "events", "Interface\\Icons\\INV_Misc_Note_06", "Events" },
         { "wishes", "Interface\\Icons\\INV_Misc_Book_11", "Wishlist" },
+        { "bounties", "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", "Bounties" },
         { "quests", "Interface\\Icons\\INV_Misc_Note_02", "Quests" },
         { "help", "Interface\\Icons\\INV_Misc_QuestionMark", "Help" },
     }) do
@@ -1481,6 +1779,8 @@ local function CreateUI()
     searchBox:SetTextColor(C.text[1], C.text[2], C.text[3])
     searchBox:SetTextInsets(28, 8, 0, 0)
     Tex(searchBox, "BACKGROUND", C.input):SetAllPoints()
+    local shade = GradTex(searchBox, "BACKGROUND", "VERTICAL", { 0, 0, 0, 0 }, { 0, 0, 0, 0.35 }, 1)
+    shade:SetPoint("TOPLEFT", 1, -1); shade:SetPoint("TOPRIGHT", -1, -1); shade:SetHeight(8)
     Border(searchBox, C.border)
     local mag = searchBox:CreateTexture(nil, "OVERLAY")
     mag:SetTexture("Interface\\Common\\UI-Searchbox-Icon")
@@ -1561,14 +1861,14 @@ local function CreateUI()
     local list = CreateFrame("Frame", nil, frame)
     list:SetPoint("TOPLEFT", contentLeft, -LIST_TOP)
     list:SetPoint("TOPRIGHT", -24, -LIST_TOP)
-    list:SetHeight(ROWS * ROW_H)
+    list:SetHeight(ROWS * ROW_H) -- (Relayout sets it from the window height)
     list:EnableMouseWheel(true)
     list:SetScript("OnMouseWheel", function(_, delta)
         offset = offset - delta * 3
         UpdateRows()
     end)
 
-    for i = 1, ROWS do
+    for i = 1, MAX_ROWS do
         local row = CreateFrame("Button", nil, list)
         row:SetHeight(ROW_H)
         row:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
@@ -1576,9 +1876,15 @@ local function CreateUI()
         row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 
         row.stripe = Tex(row, "BACKGROUND", C.rowAlt); row.stripe:SetAllPoints()
-        row.hover = Tex(row, "BACKGROUND", C.hover, 1); row.hover:SetAllPoints(); row.hover:Hide()
+        local hov = C.hover
+        row.hover = GradTex(row, "BACKGROUND", "HORIZONTAL", { hov[1], hov[2], hov[3], hov[4] * 1.6 }, { hov[1], hov[2], hov[3], hov[4] * 0.3 }, 1)
+        row.hover:SetAllPoints(); row.hover:Hide()
         row.accent = Tex(row, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.9 })
-        row.accent:SetPoint("TOPLEFT"); row.accent:SetPoint("BOTTOMLEFT"); row.accent:SetWidth(2); row.accent:Hide()
+        row.accent:SetPoint("TOPLEFT", 0, -2); row.accent:SetPoint("BOTTOMLEFT", 0, 2); row.accent:SetWidth(2); row.accent:Hide()
+        -- the gold underline of a section title in the list (shown only on those rows)
+        row.headLine = GradTex(row, "ARTWORK", "HORIZONTAL", { C.gold[1], C.gold[2], C.gold[3], 0.5 }, { C.gold[1], C.gold[2], C.gold[3], 0 })
+        row.headLine:SetPoint("BOTTOMLEFT", 4, 3); row.headLine:SetPoint("BOTTOMRIGHT", -4, 3); row.headLine:SetHeight(1)
+        row.headLine:Hide()
 
         row.icon = IconBox(row, 22)
         row.icon:SetPoint("LEFT", 8, 0)
@@ -1607,7 +1913,7 @@ local function CreateUI()
 
         -- row buttons (Accept / Crafted / Tank / ...): each carries what it does in btn.run
         row.acts = {}
-        for k = 1, 4 do
+        for k = 1, 5 do -- an organizer's weekly event needs 5: Tank, Heal, DPS, Cancel, Stop weekly
             local b = FlatButton(row, 58, 20, "")
             b.label:SetFont(FONT, 11, "")
             b:HookScript("OnClick", function(btn) if btn.run then btn.run() end end)
@@ -1637,9 +1943,10 @@ local function CreateUI()
     slider:SetPoint("TOPLEFT", list, "TOPRIGHT", 9, 0)
     slider:SetPoint("BOTTOMLEFT", list, "BOTTOMRIGHT", 9, 0)
     slider:SetValueStep(1)
-    Tex(slider, "BACKGROUND", { 1, 1, 1, 0.05 }):SetAllPoints()
+    local track = Tex(slider, "BACKGROUND", { 0, 0, 0, 0.35 })
+    track:SetPoint("TOP"); track:SetPoint("BOTTOM"); track:SetWidth(2)
     local thumb = slider:CreateTexture(nil, "ARTWORK")
-    thumb:SetColorTexture(C.goldDim[1], C.goldDim[2], C.goldDim[3], 0.8)
+    Gradient(thumb, "HORIZONTAL", { C.goldDim[1], C.goldDim[2], C.goldDim[3], 0.75 }, { C.gold[1], C.gold[2], C.gold[3], 0.9 })
     thumb:SetSize(6, 40)
     slider:SetThumbTexture(thumb)
     slider:SetScript("OnValueChanged", function(_, value)
@@ -1650,14 +1957,63 @@ local function CreateUI()
     slider:EnableMouseWheel(true)
     slider:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3; UpdateRows() end)
 
+    -- resizing: as many rows as fit the height; rows stretch with the width
+    local function Relayout()
+        ROWS = math.max(1, math.min(MAX_ROWS, math.floor((frame:GetHeight() - LIST_TOP - FOOTER_H) / ROW_H)))
+        list:SetHeight(ROWS * ROW_H)
+        for i = ROWS + 1, MAX_ROWS do rows[i]:Hide() end
+    end
+    local maxH = LIST_TOP + FOOTER_H + MAX_ROWS * ROW_H
+    frame:SetResizable(true)
+    if frame.SetResizeBounds then
+        frame:SetResizeBounds(MIN_W, MIN_H, 2000, maxH)
+    else
+        frame:SetMinResize(MIN_W, MIN_H)
+        frame:SetMaxResize(2000, maxH)
+    end
+    frame:SetScript("OnSizeChanged", function()
+        Relayout()
+        UpdateRows()
+        ns.Debounce("uiresize", 0.15, ns.RefreshUI) -- the sidebar and the rest, once dragging settles
+    end)
+    Relayout()
+
+    local grip = CreateFrame("Button", nil, frame)
+    grip:SetSize(16, 16)
+    grip:SetPoint("BOTTOMRIGHT", -3, 3)
+    grip:SetFrameLevel(frame:GetFrameLevel() + 10)
+    -- six gold dots in a corner triangle (drawn, not a game texture: those differ between clients)
+    local dots = {}
+    for _, d in ipairs({ { 0, 0 }, { 4, 0 }, { 8, 0 }, { 0, 4 }, { 4, 4 }, { 0, 8 } }) do
+        local t = grip:CreateTexture(nil, "OVERLAY")
+        t:SetSize(2, 2)
+        t:SetPoint("BOTTOMRIGHT", -2 - d[1], 2 + d[2])
+        t:SetColorTexture(C.goldDim[1], C.goldDim[2], C.goldDim[3], 1)
+        t:SetAlpha(0.7)
+        dots[#dots + 1] = t
+    end
+    local function Glow(on) for _, t in ipairs(dots) do t:SetAlpha(on and 1 or 0.7) end end
+    grip:SetScript("OnEnter", function(self)
+        Glow(true)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Drag to resize", 1, 1, 1)
+        GameTooltip:AddLine("Double-click: default size", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+    end)
+    grip:SetScript("OnLeave", function() Glow(false); GameTooltip:Hide() end)
+    grip:SetScript("OnMouseDown", function() GameTooltip:Hide(); frame:StartSizing("BOTTOMRIGHT") end)
+    grip:SetScript("OnMouseUp", function()
+        frame:StopMovingOrSizing()
+        local w, h = frame:GetSize()
+        if ns.DB() then ns.DB().ui = { w = math.floor(w + 0.5), h = math.floor(h + 0.5) } end
+    end)
+    grip:SetScript("OnDoubleClick", function() frame:SetSize(W, H); if ns.DB() then ns.DB().ui = nil end end)
+
     -- footer
-    local footLine = Tex(frame, "ARTWORK", { C.border[1], C.border[2], C.border[3], 0.4 })
-    footLine:SetHeight(1)
-    footLine:SetPoint("BOTTOMLEFT", contentLeft, 30)
-    footLine:SetPoint("BOTTOMRIGHT", -16, 30)
+    FadeLine(frame, C.border, 0.7):Place(contentLeft, 30, -16)
 
     versionText = Text(frame, 10, C.muted, "RIGHT")
-    versionText:SetPoint("BOTTOMRIGHT", -16, 11)
+    versionText:SetPoint("BOTTOMRIGHT", -22, 11) -- (clear of the resize grip)
 
     statusText = Text(frame, 10, C.muted)
     statusText:SetPoint("BOTTOMLEFT", contentLeft, 11)
@@ -1700,6 +2056,8 @@ function ns.UpdateStatus()
         statusText:SetText("Click a section title to fold it   -   Hover for details   -   Click a command to put it in chat")
     elseif mode == "wishes" then
         statusText:SetText("Wish for a recipe nobody knows: /anvil wish <recipe name>")
+    elseif mode == "bounties" then
+        statusText:SetText("Click: whisper whoever posted it   -   New bounty: /anvil bounty <name> - <reward>")
     elseif mode == "quests" then
         statusText:SetText("Hover a quest to see where to go, what it needs and which of your characters have done it")
     elseif mode == "recipes" and memberFilter then
@@ -1746,7 +2104,12 @@ function ns.RefreshUI()
         countText:SetText(("%d events"):format(#entries))
     elseif mode == "wishes" then
         BuildWishEntries(q)
-        countText:SetText(("%d wishes"):format(#entries))
+        local n = 0
+        for _, e in ipairs(entries) do if e.wish then n = n + 1 end end -- not the "nobody knows" rows
+        countText:SetText(("%d wish%s"):format(n, n == 1 and "" or "es"))
+    elseif mode == "bounties" then
+        BuildBountyEntries(q)
+        countText:SetText(("%d bount%s"):format(#entries, #entries == 1 and "y" or "ies"))
     elseif mode == "help" then
         BuildHelpEntries(q)
         countText:SetText("")
@@ -1827,9 +2190,8 @@ local function BuildOrderDialog()
     d:SetPoint("CENTER", frame, "CENTER", 60, 20)
     d:SetFrameStrata("DIALOG")
     d:EnableMouse(true)
-    Tex(d, "BACKGROUND", C.bg):SetAllPoints()
-    Border(d, C.gold)
-    local head = Tex(d, "ARTWORK", C.header)
+    Panel(d, C.gold)
+    local head = GradTex(d, "ARTWORK", "VERTICAL", C.header, C.headerTop)
     head:SetPoint("TOPLEFT", 1, -1); head:SetPoint("TOPRIGHT", -1, -1); head:SetHeight(26)
     d.title = Text(d, 13, C.gold)
     d.title:SetPoint("TOPLEFT", 12, -8)
@@ -2010,8 +2372,7 @@ local function BuildToast()
     f:SetSize(330, 58)
     f:SetPoint("TOP", UIParent, "TOP", 0, -110)
     f:SetFrameStrata("DIALOG")
-    Tex(f, "BACKGROUND", C.bg):SetAllPoints()
-    Border(f, C.gold)
+    Panel(f, C.gold)
     local bar = Tex(f, "ARTWORK", { C.gold[1], C.gold[2], C.gold[3], 0.9 })
     bar:SetPoint("TOPLEFT"); bar:SetPoint("BOTTOMLEFT"); bar:SetWidth(3)
     f.icon = IconBox(f, 36)

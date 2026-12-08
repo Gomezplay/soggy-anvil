@@ -4,8 +4,8 @@
 --   Every release gets a new vX.Y.Z number. It lives in one place, "## Version:" in SoggyAnvil.toc,
 --   and the code reads it from there.
 --     X: big changes, or addon messages older versions can't understand
---     Y: new features
---     Z: fixes only
+--     Y: big new features, like a new tab
+--     Z: fixes and small additions, like a new button on an existing list
 --   Bump it in the same change as the code, never ship a change under an old number, and name the
 --   commit "vX.Y.Z: what changed". Guildmates' addons compare versions (see NotePeer) and the footer
 --   shows "vX.Y.Z available" when someone runs a newer one, so a release without a new number never
@@ -20,7 +20,7 @@
 --   D^char^prof^ts^skill^max^i^n^ids[^r]  one chunk (i of n) of the recipe list
 --   L^char^prof1,prof2                 the full list of professions that char currently has
 --   O^id^from^to^recipe^qty^status^by^updated^prof^note^placed^paid^price   a craft order (see Orders.lua)
---   P, G, K, W, E, J                   profiles, shared stock, wishlist and events (see Guild.lua)
+--   P, G, K, W, E, J, M, B, C          profiles, shared stock, wishlist, events, mains/alts, bounties and claims (see Guild.lua)
 --   A^char                             "please announce (V) everything you have for char" (sent when an L
 --                                      names a profession we have nothing for - the V was probably lost)
 --
@@ -251,6 +251,7 @@ if type(Constants) == "table" and type(Constants.CharacterNameSeparatorConsts) =
     and type(Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR) == "string" then
     SURNAME_SEP = Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR
 end
+ns.SURNAME_SEP = SURNAME_SEP
 
 local function ReadMyName()
     local first, second = (UnitNameUnmodified or UnitName)("player")
@@ -443,6 +444,7 @@ function ns.NewId(tbl)
 end
 
 local function RefreshUISoon()
+    if ns.ClearCraftIndex then ns.ClearCraftIndex() end -- item tooltips' "Guild crafters" (UI.lua)
     Debounce("ui", 0.3, function() if ns.RefreshUI then ns.RefreshUI() end end)
     if ns.RefreshMailPanel then Debounce("mailpanel", 0.3, ns.RefreshMailPanel) end
 end
@@ -1681,6 +1683,10 @@ SlashCmdList.SOGGYANVIL = function(msg)
         if rest == "" then ns.ShowView("wishes") else ns.AddWish(rest) end
     elseif cmd == "event" or cmd == "events" then
         if rest == "" then ns.ShowView("events") else ns.EventCommand(rest) end
+    elseif cmd == "bounty" or cmd == "bounties" then
+        if rest == "" then ns.ShowView("bounties") else ns.BountyCommand(rest) end
+    elseif cmd == "main" then
+        ns.SetMain()
     else
         ns.Print("Commands (/anvil help shows them in the window, with how to use them):")
         ns.Print("  /anvil - open the window")
@@ -1689,7 +1695,9 @@ SlashCmdList.SOGGYANVIL = function(msg)
         ns.Print("  /anvil need 20 <item> - ask the guild for materials")
         ns.Print("  /anvil stock on|off - share this character's bags and bank with the guild")
         ns.Print("  /anvil wish <recipe> - ask for someone to learn a recipe (no text: show the wishlist)")
-        ns.Print("  /anvil event fri 20:00 Molten Core - post an event (no text: show events)")
+        ns.Print("  /anvil event [weekly] fri 20:00 Molten Core - post an event (no text: show events)")
+        ns.Print("  /anvil bounty <name|target> [- reward] - put a bounty on a player (no text: show bounties)")
+        ns.Print("  /anvil main - make this character your main (your others show as its alts)")
         ns.Print("  /anvil sync - ask the guild for fresh data")
         ns.Print("  /anvil status - is syncing working, and who has the addon")
         ns.Print("  /anvil log [n] - show the last sync events")

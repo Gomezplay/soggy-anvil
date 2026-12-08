@@ -12,7 +12,7 @@ local ADDON, ns = ...
 local OPEN, ACCEPTED, CRAFTED, SENT, DONE, CANCELLED = "open", "accepted", "crafted", "sent", "done", "cancelled"
 local ACTIVE = { open = true, accepted = true, crafted = true, sent = true }
 local KNOWN = { open = true, accepted = true, crafted = true, sent = true, done = true, cancelled = true }
-local KEEP_CLOSED = 3 * 86400   -- finished orders are kept (and shown) this long
+local KEEP_CLOSED = 86400       -- finished orders are kept (and shown) this long, then cleared
 local KEEP_ACTIVE = 21 * 86400  -- an order nobody touched for this long is dropped
 local MAX_QTY, NOTE_MAX = 200, 60
 local MAX_ACTIVE = 25 -- open orders one person may have at a time
@@ -264,6 +264,10 @@ function ns.OrderActions(o)
             acts[#acts + 1] = { "Mailed", SENT }
         end
     end
+    -- handed over some other way (traded in person...): either side can close it into the Finished list
+    if (mine or crafting) and o.by ~= "" and ACTIVE[o.status] and not (mine and o.status == SENT) then
+        acts[#acts + 1] = { "Done", DONE }
+    end
     -- anyone may answer a material request (they may go and get it); recipes need someone who knows them
     if not mine and o.status == OPEN and (o.to == "" or Same(o.to, me)) and (IsMats(o) or MyCrafter(o.recipe, o.prof)) then
         acts[#acts + 1] = { "Accept", ACCEPTED }
@@ -312,6 +316,8 @@ function ns.SetOrderStatus(id, status, quiet)
             ns.Print(("Crafted! Mail it to %s from the mailbox - The Soggy Anvil fills in the mail for you."):format(DisplayName(o.from)))
         elseif status == CANCELLED then
             ns.Print(("Order cancelled: %s."):format(item))
+        elseif status == DONE then
+            ns.Print(("Order done: %s. It's in the Finished list for 24 hours."):format(item))
         end
     end
     ns.RefreshUISoon()
@@ -344,7 +350,13 @@ local function Notify(o, was)
             Toast("Your order is in the mail", ("%dx %s from %s"):format(qty, item, DisplayName(o.by)), o)
         elseif o.status == OPEN and was == ACCEPTED then
             ns.Print(("%s can't do your order (%s) - it's open to everyone again."):format("The crafter", item))
+        elseif o.status == DONE and was and ACTIVE[was] then
+            ns.Print(("%s marked your order for %s as done."):format(DisplayName(o.by), item))
         end
+        return
+    end
+    if o.status == DONE and Same(o.by, me) and was and ACTIVE[was] then
+        ns.Print(("%s marked the order for %s as done."):format(DisplayName(o.from), item))
         return
     end
     if o.status == OPEN and (was == nil or was ~= OPEN) then
@@ -446,7 +458,7 @@ local SECTIONS = {
     { key = "mine", title = "Your orders" },
     { key = "guild", title = "Open guild orders", short = "Guild orders" },
     { key = "others", title = "In progress in the guild", short = "In progress" },
-    { key = "history", title = "Finished (last 3 days)", short = "Finished" },
+    { key = "history", title = "Finished (last 24 hours)", short = "Finished" },
 }
 ns.ORDER_SECTIONS = SECTIONS
 
@@ -526,7 +538,7 @@ function ns.OrderStatusText(o)
         return "Accepted by " .. by
     elseif o.status == CRAFTED then return "Crafted by " .. by .. " - mailing"
     elseif o.status == SENT then return "Mailed by " .. by
-    elseif o.status == DONE then return "Received"
+    elseif o.status == DONE then return "Done"
     elseif o.status == CANCELLED then return "Cancelled" end
     return o.status
 end
@@ -666,7 +678,7 @@ local function SetMailMoney(copper)
     end
 end
 
-local function FillMail(name, subject, want, kind, id, label, money)
+local function FillMail(name, subject, want, kind, id, label, money, onSent)
     -- The Send Mail tab is opened by the player: clicking it from addon code can break the mailbox.
     if not SendTabOpen() then
         ns.Print("Open the Send Mail tab first, then click again.")
@@ -680,7 +692,7 @@ local function FillMail(name, subject, want, kind, id, label, money)
     end
     if SendMailNameEditBox then SendMailNameEditBox:SetText(name) end
     if SendMailSubjectEditBox then SendMailSubjectEditBox:SetText(subject) end
-    pending = { id = id, kind = kind, name = name, subject = subject, at = GetTime() }
+    pending = { id = id, kind = kind, name = name, subject = subject, at = GetTime(), onSent = onSent }
     if money then
         if GetMoney and GetMoney() < money then
             ns.Print(("You don't have %s on you."):format(ns.MoneyText(money)))
@@ -826,8 +838,7 @@ local function BuildPanel()
     f:SetFrameStrata("MEDIUM")
     f:SetClampedToScreen(true)
     f:EnableMouse(true)
-    S.Tex(f, "BACKGROUND", S.C.bg):SetAllPoints()
-    S.Border(f, S.C.border)
+    S.Panel(f)
     local head = S.Tex(f, "ARTWORK", S.C.header)
     head:SetPoint("TOPLEFT", 1, -1); head:SetPoint("TOPRIGHT", -1, -1); head:SetHeight(24)
     f.title = S.Text(f, 12, S.C.gold)
@@ -860,8 +871,9 @@ local function RowButton(parent, i)
     b:SetHeight(24)
     b:SetPoint("TOPLEFT", 8, -30 - (i - 1) * 28)
     b:SetPoint("TOPRIGHT", -8, -30 - (i - 1) * 28)
-    b.bg = S.Tex(b, "BACKGROUND", { 0.13, 0.10, 0.07, 1 })
+    b.bg = b:CreateTexture(nil, "BACKGROUND")
     b.bg:SetAllPoints()
+    S.PaintButton(b.bg, false)
     S.Border(b, S.C.border)
     b.label = S.Text(b, 11, S.C.text)
     b.label:SetPoint("LEFT", 8, 0)
@@ -870,11 +882,11 @@ local function RowButton(parent, i)
     b.arrow:SetPoint("RIGHT", -8, 0)
     b.arrow:SetText(">")
     b:SetScript("OnEnter", function(self)
-        self.bg:SetColorTexture(0.20, 0.15, 0.09, 1)
+        S.PaintButton(self.bg, true)
         self:SetBorderColor(S.C.gold[1], S.C.gold[2], S.C.gold[3])
     end)
     b:SetScript("OnLeave", function(self)
-        self.bg:SetColorTexture(0.13, 0.10, 0.07, 1)
+        S.PaintButton(self.bg, false)
         self:SetBorderColor(S.C.border[1], S.C.border[2], S.C.border[3])
     end)
     b:SetScript("OnClick", function(self) if self.click then self.click() end end)
@@ -907,6 +919,9 @@ function ns.RefreshMailPanel()
     panel:Show()
 end
 
+-- Fill in a money mail; onSent runs once it's actually sent (bounties use this).
+function ns.MailMoney(name, subject, money, onSent) FillMail(name, subject, nil, "money", nil, "", money, onSent) end
+
 ---------------------------------------------------------------------------
 -- Events
 ---------------------------------------------------------------------------
@@ -931,6 +946,7 @@ ev:SetScript("OnEvent", function(_, event)
         -- only the mail we filled: same person and our subject (not another mail to them sent meanwhile)
         if lastSendTo and lastSendTo:lower() ~= p.name:lower() then return end
         if lastSendSubject and lastSendSubject ~= p.subject then return end
+        if p.onSent then p.onSent(); return end
         local o = Orders()[p.id]
         if not o then return end
         if p.kind == "item" and ACTIVE[o.status] and o.status ~= SENT then
