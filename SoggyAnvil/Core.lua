@@ -519,6 +519,9 @@ function ns.QueueData(msg)
     dataQ[#dataQ + 1] = { msg = msg }
 end
 
+-- true when the last message sent came from ctrlQ (so the next turn goes to recipe data)
+local lastWasCtrl = false
+
 local function ProcessQueue()
     if not IsInGuild() then
         if #ctrlQ + #dataQ > 0 then
