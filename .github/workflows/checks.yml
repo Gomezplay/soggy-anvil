@@ -1,0 +1,22 @@
+# Runs tests/run.sh (luacheck, version check, sync simulation) on every pull request and on pushes to main.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the version check and the mixed-version test read the base branch
+
+      - name: Install Lua 5.1 and luacheck
+        run: sudo apt-get update && sudo apt-get install -y lua5.1 lua-check
+
+      - name: Run the checks
+        # Pull requests are compared with the branch they go into; a push to main with the main before it.
+        run: bash tests/run.sh "${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}"
