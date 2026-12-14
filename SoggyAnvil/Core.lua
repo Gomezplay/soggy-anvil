@@ -1685,12 +1685,15 @@ SlashCmdList.SOGGYANVIL = function(msg)
         if rest == "" then ns.ShowView("events") else ns.EventCommand(rest) end
     elseif cmd == "bounty" or cmd == "bounties" then
         if rest == "" then ns.ShowView("bounties") else ns.BountyCommand(rest) end
+    elseif cmd == "notes" or cmd == "note" then
+        ns.ShowView("notes")
     elseif cmd == "main" then
         ns.SetMain()
     else
         ns.Print("Commands (/anvil help shows them in the window, with how to use them):")
         ns.Print("  /anvil - open the window")
         ns.Print("  /anvil search <text> - open the window and search")
+        ns.Print("  /anvil notes - your notepad")
         ns.Print("  /anvil orders - craft orders (right-click a recipe to order it)")
         ns.Print("  /anvil need 20 <item> - ask the guild for materials")
         ns.Print("  /anvil stock on|off - share this character's bags and bank with the guild")

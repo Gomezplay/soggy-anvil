@@ -32,6 +32,7 @@ local C = {
     text     = { 0.93, 0.90, 0.84 },
     muted    = { 0.60, 0.54, 0.46 },
     input    = { 0.025, 0.020, 0.016, 1 },
+    paper    = { 0.125, 0.110, 0.090, 1 }, -- the notepad page: a warm dark gray, not black (body text on it is about 13:1)
     rowAlt   = { 1, 1, 1, 0.025 },
     hover    = { 1, 0.72, 0.30, 0.10 },
     selected = { 1, 0.72, 0.30, 0.14 },
@@ -197,7 +198,8 @@ local entries = {}
 local profFilter          -- nil = all professions
 local memberFilter        -- a character key: Recipes view shows only their recipes
 local memberChip          -- the "Name  x" tag in the search box while memberFilter is set
-local mode = "recipes"    -- or "members", "orders", "stock", "events", "wishes", "bounties", "quests", "help"
+local mode = "recipes"    -- or "members", "orders", "stock", "events", "wishes", "bounties", "quests", "notes", "help"
+local notePad            -- the Notes tab: a plain notepad (notePad.edit is the text box)
 local entriesMode = "recipes" -- the view the current list was built for
 local onlineOnly = false
 local offset = 0
@@ -510,6 +512,15 @@ local HELP = {
         { "Quests tab", "daily, weekly and other time-gated quests, whether you've done them, and when they reset",
           "The addon sees you hand a quest in, so it can only mark quests done while it's running. "
             .. "Hover a quest to see your other characters." },
+    } },
+    { "Notes", {
+        { "/anvil notes", "open the Notes tab: a notepad for anything you want to remember",
+          "Saved as you type, on this computer only, and shared by all your characters on this account. "
+            .. "Nobody in the guild can see it." },
+        { "Read view", "write in markdown, then click Read view (or Ctrl+E) to see it as a page",
+          "# Heading (## and ### are smaller), - list, 1. list, - [ ] task (click the box in Read view to tick it), "
+            .. "**bold**, *italic*, ~~struck~~, `code`, ```code block```, > quote, --- divider. "
+            .. "Bold, italic and code show as colors: WoW can't mix fonts within a line." },
     } },
     { "If something doesn't sync", {
         { "/anvil sync", "ask everyone online for fresh data" },
@@ -1572,7 +1583,7 @@ local function UpdateSidebar()
     navButtons.orders.count:SetText(waiting > 0 and ("|cffff7f3f" .. waiting .. "|r") or "")
 
     local items
-    local noList = mode == "stock" or mode == "events" or mode == "wishes" or mode == "bounties" or mode == "help" or mode == "quests"
+    local noList = mode == "stock" or mode == "events" or mode == "wishes" or mode == "bounties" or mode == "help" or mode == "quests" or mode == "notes"
     profLabel:SetShown(not noList)
     profLabel.line:SetShown(not noList)
     if noList then
@@ -1749,6 +1760,7 @@ local function CreateUI()
         { "wishes", "Interface\\Icons\\INV_Misc_Book_11", "Wishlist" },
         { "bounties", "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", "Bounties" },
         { "quests", "Interface\\Icons\\INV_Misc_Note_02", "Quests" },
+        { "notes", "Interface\\Icons\\INV_Scroll_02", "Notes" },
         { "help", "Interface\\Icons\\INV_Misc_QuestionMark", "Help" },
     }) do
         local key = v[1]
@@ -1957,6 +1969,149 @@ local function CreateUI()
     slider:EnableMouseWheel(true)
     slider:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 3; UpdateRows() end)
 
+    -- Notes tab: a plain notepad over the search box and list, saved in SoggyAnvilDB.notes
+    -- (this account, every character). Kept on this computer, never sent to the guild.
+    frame.list = list
+    notePad = CreateFrame("Frame", nil, frame)
+    notePad:SetPoint("TOPLEFT", contentLeft, -(LIST_TOP - 6)) -- the Edit/Read button sits above it, in the search box's place
+    notePad:SetPoint("BOTTOMRIGHT", -16, FOOTER_H + 6)
+    Tex(notePad, "BACKGROUND", C.paper):SetAllPoints()
+    Border(notePad, C.border)
+    notePad:EnableMouse(true)
+    notePad:Hide()
+    -- readability: 14 pt text with room between lines, generous margins, and lines no wider than
+    -- about 80 characters however wide the window gets (longer lines are hard to follow)
+    local TEXT_MAX_W, PAD = 720, 18
+    local sf = CreateFrame("ScrollFrame", nil, notePad, "UIPanelScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT", PAD, -PAD + 2)
+    sf:SetPoint("BOTTOMRIGHT", -30, PAD - 6)
+    sf.scrollBarHideable = true -- Blizzard's template hides the bar while everything fits
+    if sf.ScrollBar then sf.ScrollBar:Hide() end -- until there is something to scroll
+    local edit = CreateFrame("EditBox", nil, sf)
+    notePad.edit = edit
+    edit:SetMultiLine(true)
+    edit:SetAutoFocus(false)
+    edit:SetMaxLetters(0)
+    edit:SetFont(FONT, 14, "")
+    edit:SetSpacing(3)
+    edit:SetTextColor(C.text[1], C.text[2], C.text[3])
+    edit:SetSize(400, 20)
+    sf:SetScrollChild(edit)
+    sf:SetScript("OnSizeChanged", function(_, w) edit:SetWidth(math.min(w, TEXT_MAX_W)) end) -- word wrap follows the window
+
+    -- Read view: the note's markdown shown as a page (Notes.lua turns it into SimpleHTML)
+    local rsf = CreateFrame("ScrollFrame", nil, notePad, "UIPanelScrollFrameTemplate")
+    rsf:SetPoint("TOPLEFT", PAD, -PAD + 2)
+    rsf:SetPoint("BOTTOMRIGHT", -30, PAD - 6)
+    rsf.scrollBarHideable = true
+    if rsf.ScrollBar then rsf.ScrollBar:Hide() end -- until there is something to scroll
+    rsf:Hide()
+    local html = CreateFrame("SimpleHTML", nil, rsf)
+    html:SetSize(400, 20)
+    rsf:SetScrollChild(html)
+    -- a clear size step between heading levels; h3 a softer gold so the levels read apart
+    for tag, size in pairs({ h1 = 24, h2 = 19, h3 = 16, p = 14 }) do
+        html:SetFont(tag, FONT, size, "")
+        local c = (tag == "p" and C.text) or (tag == "h3" and C.goldDim) or C.gold
+        html:SetTextColor(tag, c[1], c[2], c[3])
+        pcall(html.SetSpacing, html, tag, 3) -- room between wrapped lines, where the client allows it
+    end
+    if html.SetHyperlinkFormat then html:SetHyperlinkFormat("|H%s|h%s|h") end -- no [brackets] around links
+    if html.SetHyperlinksEnabled then html:SetHyperlinksEnabled(true) end
+
+    local function Reading() return ns.DB() and ns.DB().notesRead end
+    local function Render()
+        local text = ns.DB() and ns.DB().notes or ""
+        local w = math.min(rsf:GetWidth(), TEXT_MAX_W)
+        html:SetWidth(w)
+        if text:match("^%s*$") then
+            html:SetText("<html><body><p>|cff9a917fNothing here yet. Click Edit and write in markdown: "
+                .. "# Heading, - list, - [ ] task, **bold**, *italic*, `code`, &gt; quote, ---|r</p></body></html>")
+        else
+            html:SetText(ns.MarkdownToHTML(text, w))
+        end
+        -- the page is as tall as its text, so the scroll frame knows how far it goes
+        local h = html.GetContentHeight and html:GetContentHeight()
+        if not h or h <= 0 then
+            local top, low = html:GetTop(), nil
+            for _, r in ipairs({ html:GetRegions() }) do
+                local b = r:GetBottom()
+                if b and (not low or b < low) then low = b end
+            end
+            h = (top and low) and (top - low) or 0
+        end
+        html:SetHeight(math.max(20, h + 10))
+    end
+    rsf:SetScript("OnSizeChanged", function() if rsf:IsShown() then Render() end end)
+    html:SetScript("OnHyperlinkClick", function(_, link, text, button)
+        local n = tonumber(link:match("^task:(%d+)$"))
+        if n then
+            if ns.DB() then ns.DB().notes = ns.ToggleTask(ns.DB().notes, n) end
+            Render()
+        else
+            SetItemRef(link, text, button) -- an item link pasted into the note
+        end
+    end)
+    html:SetScript("OnHyperlinkEnter", function(self, link)
+        if not link:match("^item:") then return end
+        GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
+        GameTooltip:SetHyperlink(link)
+        GameTooltip:Show()
+    end)
+    html:SetScript("OnHyperlinkLeave", GameTooltip_Hide)
+
+    -- one button switches between writing and reading, like Obsidian's (Ctrl+E too, while writing)
+    local viewBtn = FlatButton(notePad, 96, 28, "")
+    viewBtn:SetPoint("BOTTOMLEFT", notePad, "TOPLEFT", 0, 6)
+    local viewHint = Text(notePad, 11, C.muted)
+    viewHint:SetPoint("LEFT", viewBtn, "RIGHT", 12, 0)
+    local function SetReading(on, focus)
+        if ns.DB() then ns.DB().notesRead = on or nil end
+        sf:SetShown(not on)
+        rsf:SetShown(on)
+        viewBtn.label:SetText(on and "Edit" or "Read view")
+        viewHint:SetText(on and "Click a checkbox to tick it   -   Hover an item link for its tooltip"
+            or "Write in markdown: # heading, - list, - [ ] task, **bold**, `code`, > quote")
+        if on then
+            edit:ClearFocus()
+            Render()
+        else
+            edit:SetText(ns.DB() and ns.DB().notes or "")
+            if focus then edit:SetFocus() end
+        end
+        ns.UpdateStatus()
+    end
+    viewBtn:SetScript("OnClick", function() SetReading(not Reading(), true) end)
+    edit:SetScript("OnKeyDown", function(_, key)
+        if key == "E" and IsControlKeyDown() then SetReading(true) end
+    end)
+
+    -- clicking the empty space under the text puts the cursor at the end, like Notepad
+    notePad:SetScript("OnMouseDown", function()
+        if Reading() then return end
+        edit:SetFocus()
+        edit:SetCursorPosition(#(edit:GetText() or ""))
+    end)
+    notePad:SetScript("OnShow", function() SetReading(Reading()) end)
+    notePad:SetScript("OnHide", function() edit:ClearFocus() end) -- or it keeps the keyboard while hidden
+    edit:SetScript("OnEditFocusGained", function() notePad:SetBorderColor(C.gold[1], C.gold[2], C.gold[3]) end)
+    edit:SetScript("OnEditFocusLost", function() notePad:SetBorderColor(C.border[1], C.border[2], C.border[3]) end)
+    edit:SetScript("OnEscapePressed", edit.ClearFocus)
+    edit:SetScript("OnTabPressed", function(self) self:Insert("    ") end)
+    edit:SetScript("OnTextChanged", function(self, userInput)
+        if userInput and ns.DB() then ns.DB().notes = self:GetText() end
+        if ScrollingEdit_OnTextChanged then ScrollingEdit_OnTextChanged(self, sf) end
+        ns.UpdateStatus()
+    end)
+    -- keep the cursor in view while typing (Blizzard's helpers from UIPanelTemplates)
+    edit:SetScript("OnCursorChanged", function(self, ...)
+        if ScrollingEdit_OnCursorChanged then ScrollingEdit_OnCursorChanged(self, ...) end
+        ns.UpdateStatus()
+    end)
+    edit:SetScript("OnUpdate", function(self, elapsed)
+        if ScrollingEdit_OnUpdate then ScrollingEdit_OnUpdate(self, elapsed, sf) end
+    end)
+
     -- resizing: as many rows as fit the height; rows stretch with the width
     local function Relayout()
         ROWS = math.max(1, math.min(MAX_ROWS, math.floor((frame:GetHeight() - LIST_TOP - FOOTER_H) / ROW_H)))
@@ -2033,6 +2188,20 @@ function ns.UpdateStatus()
     if not statusText then return end
     local newer = ns.NewerVersion()
     versionText:SetText("v" .. ns.VERSION .. (newer and ("  |cffffc75cv" .. newer .. " available|r") or ""))
+    if mode == "notes" and notePad then
+        -- Notepad's status bar: where the cursor is, and how long the note is
+        local text = notePad.edit:GetText() or ""
+        local before = text:sub(1, notePad.edit:GetCursorPosition())
+        local _, breaks = before:gsub("\n", "")
+        local len = strlenutf8 or string.len
+        if ns.DB() and ns.DB().notesRead then
+            statusText:SetText(("Read view   -   %d characters   -   Click Edit to change the note"):format(len(text)))
+        else
+            statusText:SetText(("Ln %d, Col %d   -   %d characters   -   Saved as you type   -   Ctrl+E: Read view")
+                :format(breaks + 1, len(before:match("[^\n]*$")) + 1, len(text)))
+        end
+        return
+    end
     local q = ns.QueueLength()
     if not IsInGuild() then
         statusText:SetText("Not in a guild")
@@ -2082,6 +2251,17 @@ function ns.RefreshUI()
     -- only these lists can be cut down to who's online
     onlineToggle:SetShown(mode == "recipes" or mode == "members" or mode == "stock")
     if memberFilter and (mode ~= "recipes" or not ns.DB().chars[memberFilter]) then memberFilter = nil end
+    local notes = mode == "notes"
+    notePad:SetShown(notes)
+    searchBox:SetShown(not notes)
+    frame.list:SetShown(not notes)
+    countText:SetShown(not notes)
+    if notes then
+        slider:Hide()
+        UpdateSidebar()
+        ns.UpdateStatus()
+        return
+    end
     if memberFilter then
         memberChip.label:SetText(ShortName(memberFilter))
         local w = math.min(200, (memberChip.label:GetStringWidth() or 80) + 28)

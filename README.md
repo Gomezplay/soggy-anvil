@@ -20,6 +20,7 @@ Type `/anvil help` for every command inside the game.
   - [Wishlist](#wishlist)
   - [Bounties](#bounties)
   - [Quests](#quests)
+  - [Notes](#notes)
 - [Commands](#commands)
 - [Troubleshooting](#troubleshooting)
 - [How it works](#how-it-works)
@@ -136,6 +137,16 @@ it needs, the reward, and which of your other characters have done it. A quest c
 in with the addon running. In Demand and Field of Honor are also recognized by quest ID, and the Darkmoon
 Faire timer follows its schedule (the Monday after the first Friday of the month).
 
+### Notes
+The **Notes** tab is a simple notepad: type anything you want to remember. It saves as you type, is shared by
+all your characters on this account, and stays on your computer (nobody in the guild sees it). The footer shows
+the line and column of the cursor and how long the note is, like Notepad's status bar.
+
+Write in markdown and click **Read view** (or press Ctrl+E) to see the note as a page, like Obsidian's
+Reading view: `#`/`##`/`###` headings, `-` and `1.` lists, `- [ ]` tasks (click the box to tick it), `**bold**`,
+`*italic*`, `~~struck~~`, `` `code` ``, code blocks, `>` quotes and `---` dividers. WoW can't mix fonts within a
+line, so bold, italic and code show as colors. Item links pasted into a note show their tooltip on hover.
+
 ## Commands
 | Command | What it does |
 |---|---|
@@ -149,6 +160,7 @@ Faire timer follows its schedule (the Monday after the first Friday of the month
 | `/anvil main` | Make this character your main |
 | `/anvil wish <recipe>` | Add to the recipe wishlist (no text: show it) |
 | `/anvil bounty <name> [- reward]` | Put a bounty on a player (no text: show bounties) |
+| `/anvil notes` | Open the Notes tab |
 | `/anvil sync` | Ask guildmates for fresh data |
 | `/anvil clear` | Forget all guildmates' data (keeps yours) |
 | `/anvil minimap` | Show or hide the minimap button |
